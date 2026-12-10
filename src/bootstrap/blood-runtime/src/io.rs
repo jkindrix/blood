@@ -1741,7 +1741,7 @@ pub mod macos {
 
     /// Kqueue-based I/O driver for macOS/BSD.
     pub struct KqueueDriver {
-        kqueue_fd: RawFd,
+        kqueue: nix::sys::event::Kqueue,
         pending: parking_lot::Mutex<HashMap<IoOpId, KqueuePendingOp>>,
     }
 
@@ -1757,10 +1757,10 @@ pub mod macos {
     impl KqueueDriver {
         /// Create a new kqueue driver.
         pub fn new() -> io::Result<Self> {
-            use nix::sys::event::kqueue;
-            let kqueue_fd = kqueue()?;
+            use nix::sys::event::Kqueue;
+            let kqueue = Kqueue::new()?;
             Ok(Self {
-                kqueue_fd,
+                kqueue,
                 pending: parking_lot::Mutex::new(HashMap::new()),
             })
         }
@@ -1856,15 +1856,9 @@ pub mod macos {
         }
     }
 
-    impl Drop for KqueueDriver {
-        fn drop(&mut self) {
-            let _ = nix::unistd::close(self.kqueue_fd);
-        }
-    }
-
     impl IoDriver for KqueueDriver {
         fn submit(&self, op_id: IoOpId, op: IoOp) -> io::Result<()> {
-            use nix::sys::event::{kevent, EventFilter, EventFlag, FilterFlag, KEvent};
+            use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent};
 
             let (ident, filter) = match &op {
                 IoOp::Read { fd, .. } => {
@@ -1876,7 +1870,7 @@ pub mod macos {
                         0,
                         op_id.as_u64() as isize,
                     );
-                    kevent(self.kqueue_fd, &[event], &mut [], 0)?;
+                    self.kqueue.kevent(&[event], &mut [], None)?;
                     (*fd as usize, EventFilter::EVFILT_READ)
                 }
                 IoOp::Write { fd, .. } => {
@@ -1888,7 +1882,7 @@ pub mod macos {
                         0,
                         op_id.as_u64() as isize,
                     );
-                    kevent(self.kqueue_fd, &[event], &mut [], 0)?;
+                    self.kqueue.kevent(&[event], &mut [], None)?;
                     (*fd as usize, EventFilter::EVFILT_WRITE)
                 }
                 IoOp::Accept { fd } => {
@@ -1900,7 +1894,7 @@ pub mod macos {
                         0,
                         op_id.as_u64() as isize,
                     );
-                    kevent(self.kqueue_fd, &[event], &mut [], 0)?;
+                    self.kqueue.kevent(&[event], &mut [], None)?;
                     (*fd as usize, EventFilter::EVFILT_READ)
                 }
                 IoOp::Connect { fd, .. } => {
@@ -1912,7 +1906,7 @@ pub mod macos {
                         0,
                         op_id.as_u64() as isize,
                     );
-                    kevent(self.kqueue_fd, &[event], &mut [], 0)?;
+                    self.kqueue.kevent(&[event], &mut [], None)?;
                     (*fd as usize, EventFilter::EVFILT_WRITE)
                 }
                 IoOp::Poll { fd, interest } => {
@@ -1944,7 +1938,7 @@ pub mod macos {
                         }
                     }
                     if !events.is_empty() {
-                        kevent(self.kqueue_fd, &events, &mut [], 0)?;
+                        self.kqueue.kevent(&events, &mut [], None)?;
                     }
                     (*fd as usize, primary_filter)
                 }
@@ -1954,18 +1948,17 @@ pub mod macos {
                     return Ok(());
                 }
                 IoOp::Timeout { duration } => {
-                    // Use EVFILT_TIMER for timeouts
-                    let ms = duration.as_millis() as isize;
+                    // Use EVFILT_TIMER for timeouts (data is in nanoseconds)
                     let timer_id = op_id.as_u64() as usize;
                     let event = KEvent::new(
                         timer_id,
                         EventFilter::EVFILT_TIMER,
                         EventFlag::EV_ADD | EventFlag::EV_ONESHOT,
-                        FilterFlag::NOTE_MSECONDS,
-                        ms,
+                        FilterFlag::NOTE_NSECONDS,
+                        duration.as_nanos() as isize,
                         op_id.as_u64() as isize,
                     );
-                    kevent(self.kqueue_fd, &[event], &mut [], 0)?;
+                    self.kqueue.kevent(&[event], &mut [], None)?;
                     (timer_id, EventFilter::EVFILT_TIMER)
                 }
             };
@@ -1977,7 +1970,7 @@ pub mod macos {
         }
 
         fn poll(&self, timeout: Duration) -> io::Result<Vec<IoCompletion>> {
-            use nix::sys::event::{kevent, EventFilter, KEvent};
+            use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent};
             use nix::sys::time::TimeSpec;
 
             let timeout_spec = TimeSpec::from_duration(timeout);
@@ -1985,15 +1978,18 @@ pub mod macos {
                 KEvent::new(
                     0,
                     EventFilter::EVFILT_READ,
-                    Default::default(),
-                    Default::default(),
+                    EvFlags::empty(),
+                    FilterFlag::empty(),
                     0,
                     0
                 );
                 64
             ];
 
-            let nfds = match kevent(self.kqueue_fd, &[], &mut events, timeout_spec) {
+            let nfds = match self
+                .kqueue
+                .kevent(&[], &mut events, Some(*timeout_spec.as_ref()))
+            {
                 Ok(n) => n,
                 Err(nix::errno::Errno::EINTR) => 0,
                 Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
@@ -2005,9 +2001,16 @@ pub mod macos {
             for i in 0..nfds {
                 let event = &events[i];
                 let op_id = IoOpId(event.udata() as u64);
+                // `KEvent::filter` reports an error for a filter this nix version does
+                // not know; such an event cannot belong to any op we submitted, so skip it
+                // instead of matching it against a wrong arm.
+                let filter = match event.filter() {
+                    Ok(filter) => filter,
+                    Err(_) => continue,
+                };
 
                 if let Some(pop) = pending.remove(&op_id) {
-                    let result = match (&pop.op, event.filter()) {
+                    let result = match (&pop.op, filter) {
                         (
                             IoOp::Read {
                                 fd,
@@ -2042,10 +2045,10 @@ pub mod macos {
                         }
                         (IoOp::Poll { .. }, _) => {
                             let mut interest = Interest(0);
-                            if event.filter() == EventFilter::EVFILT_READ {
+                            if filter == EventFilter::EVFILT_READ {
                                 interest = interest.union(Interest::READABLE);
                             }
-                            if event.filter() == EventFilter::EVFILT_WRITE {
+                            if filter == EventFilter::EVFILT_WRITE {
                                 interest = interest.union(Interest::WRITABLE);
                             }
                             IoResult::Ready(interest)
@@ -2057,7 +2060,7 @@ pub mod macos {
                         }
                         _ => IoResult::Error(IoError::new(
                             -1,
-                            format!("unexpected event filter {:?} for operation", event.filter()),
+                            format!("unexpected event filter {:?} for operation", filter),
                         )),
                     };
 
@@ -2069,7 +2072,7 @@ pub mod macos {
         }
 
         fn cancel(&self, op_id: IoOpId) -> io::Result<()> {
-            use nix::sys::event::{kevent, EventFlag, FilterFlag, KEvent};
+            use nix::sys::event::{EventFlag, FilterFlag, KEvent};
 
             let mut pending = self.pending.lock();
             if let Some(pop) = pending.remove(&op_id) {
@@ -2083,7 +2086,7 @@ pub mod macos {
                     0,
                 );
                 // Ignore errors - the event may have already fired
-                let _ = kevent(self.kqueue_fd, &[event], &mut [], 0);
+                let _ = self.kqueue.kevent(&[event], &mut [], None);
 
                 // For Poll operations with both read and write, also cancel the other filter
                 if let IoOp::Poll { fd, interest } = &pop.op {
@@ -2103,7 +2106,7 @@ pub mod macos {
                             0,
                             0,
                         );
-                        let _ = kevent(self.kqueue_fd, &[event], &mut [], 0);
+                        let _ = self.kqueue.kevent(&[event], &mut [], None);
                     }
                 }
             }
