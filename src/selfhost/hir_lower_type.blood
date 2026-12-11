@@ -1158,7 +1158,10 @@ pub fn lower_effect_row(ctx: &mut hir_lower_ctx.LoweringCtx, row: &ast.EffectRow
 fn lower_effect_ref(ctx: &mut hir_lower_ctx.LoweringCtx, ty: &ast.Type) -> Option<hir_ty.EffectRef> {
     match &ty.kind {
         &ast.TypeKind.Path(ref path) => {
-            if path.segments.len() == 1 {
+            // Resolve the effect's DefId. Single-segment paths (`E`) use scope
+            // lookup; multi-segment paths (`module.E`) use qualified resolution,
+            // the same as `perform module.E.op()` and `handler H for module.E`.
+            let resolved_def_id: Option<hir_def.DefId> = if path.segments.len() == 1 {
                 let seg = &path.segments[0];
                 // Re-intern from span for consistent symbol indices
                 let name_str = ctx.span_to_string(seg.name.span);
@@ -1167,43 +1170,77 @@ fn lower_effect_ref(ctx: &mut hir_lower_ctx.LoweringCtx, ty: &ast.Type) -> Optio
                 if lookup.is_some() {
                     let result = lookup.unwrap();
                     let binding = ctx.resolver.scope_binding(result.scope_index, result.binding_index);
-                    let def_id = binding.def_id;
+                    Option.Some(binding.def_id)
+                } else {
+                    Option.None
+                }
+            } else if path.segments.len() > 1 {
+                let mut names: Vec<common.SpannedSymbol> = Vec.with_capacity(path.segments.len());
+                for si in 0usize..path.segments.len() {
+                    let seg = &path.segments[si];
+                    let name_str = ctx.span_to_string(seg.name.span);
+                    let re_interned = ctx.intern(name_str.as_str());
+                    names.push(common.SpannedSymbol { symbol: re_interned, span: seg.name.span });
+                }
+                match ctx.resolver.resolve_qualified_path(&names) {
+                    Option.Some(result) => {
+                        if result.is_module {
+                            // `a.b` where `b` is a module, not an effect
+                            ctx.error(
+                                hir.DiagnosticCode.E0504,
+                                common.make_string("not an effect type"),
+                                ty.span,
+                            );
+                            return Option.None;
+                        }
+                        Option.Some(result.def_id)
+                    }
+                    Option.None => Option.None,
+                }
+            } else {
+                Option.None
+            };
 
-                    // Check if the resolved item is definitely NOT an effect
-                    match ctx.get_item(def_id) {
-                        Option.Some(ref entry) => {
-                            match &entry.item.kind {
-                                &hir_item.ItemKind.Effect(_) => {
-                                    // Good — this is an effect
-                                }
-                                _ => {
-                                    // Not an effect — report error
-                                    ctx.error(
-                                        hir.DiagnosticCode.E0504,
-                                        common.make_string("not an effect type"),
-                                        ty.span,
-                                    );
-                                    return Option.None;
-                                }
+            if resolved_def_id.is_some() {
+                let def_id = resolved_def_id.unwrap();
+
+                // Check if the resolved item is definitely NOT an effect
+                match ctx.get_item(def_id) {
+                    Option.Some(ref entry) => {
+                        match &entry.item.kind {
+                            &hir_item.ItemKind.Effect(_) => {
+                                // Good — this is an effect
+                            }
+                            _ => {
+                                // Not an effect — report error
+                                ctx.error(
+                                    hir.DiagnosticCode.E0504,
+                                    common.make_string("not an effect type"),
+                                    ty.span,
+                                );
+                                return Option.None;
                             }
                         }
-                        Option.None => {
-                            // Forward reference: item not yet lowered in this
-                            // single-pass HIR lowering. Assume it is an effect
-                            // definition — type checking will validate this
-                            // assumption and report an error if incorrect.
-                            // This is a known limitation of single-pass lowering;
-                            // a future multi-pass design would eliminate this.
-                        }
                     }
-
-                    let type_args = match &seg.args {
-                        &Some(ref args) => lower_type_args(ctx, args),
-                        &None => Vec.new(),
-                    };
-
-                    return Some(hir_ty.EffectRef.new(def_id, type_args));
+                    Option.None => {
+                        // Forward reference: item not yet lowered in this
+                        // single-pass HIR lowering. Assume it is an effect
+                        // definition — type checking will validate this
+                        // assumption and report an error if incorrect.
+                        // This is a known limitation of single-pass lowering;
+                        // a future multi-pass design would eliminate this.
+                    }
                 }
+
+                // Type arguments come from the last segment (`module.E<T>`),
+                // matching type-path lowering.
+                let last_seg = &path.segments[path.segments.len() - 1];
+                let type_args = match &last_seg.args {
+                    &Some(ref args) => lower_type_args(ctx, args),
+                    &None => Vec.new(),
+                };
+
+                return Some(hir_ty.EffectRef.new(def_id, type_args));
             }
             ctx.error(
                 hir.DiagnosticCode.E0208,

@@ -1,0 +1,14 @@
+// COMPILE_FAIL: E0306
+// EXPECT: E0306
+// EXPECT: not an effect type
+// Test: a qualified effect-row path that resolves to a struct is rejected
+// (companion to t05_effect_row_qualified_path, #8).
+mod t05_effect_row_qualified_path_lib;
+
+fn f() -> i32 / {t05_effect_row_qualified_path_lib.Plain} {
+    0
+}
+
+fn main() -> i32 {
+    0
+}
