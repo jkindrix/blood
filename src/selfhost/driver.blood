@@ -162,7 +162,7 @@ impl Compiler {
         // Lower to HIR
         let lower_result = hir_lower.lower_program(program, source);
         if has_error_diagnostics(&lower_result.diagnostics) {
-            let errors = convert_hir_diagnostics(&lower_result.diagnostics);
+            let errors = convert_hir_diagnostics(&lower_result.diagnostics, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -173,7 +173,7 @@ impl Compiler {
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
         if !typeck_result.success {
-            let errors = convert_type_errors(&typeck_result.errors);
+            let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -212,7 +212,7 @@ impl Compiler {
         // Phase 2: Lower to HIR with base_dir
         let lower_result = hir_lower.lower_program_with_base_dir(program, base_dir, source, Option.None);
         if has_error_diagnostics(&lower_result.diagnostics) {
-            let errors = convert_hir_diagnostics(&lower_result.diagnostics);
+            let errors = convert_hir_diagnostics(&lower_result.diagnostics, &lower_result.module_names);
             return CompileResult.err(errors);
         }
 
@@ -232,7 +232,7 @@ impl Compiler {
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
         if !typeck_result.success {
-            let errors = convert_type_errors(&typeck_result.errors);
+            let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CompileResult.err(errors);
         }
 
@@ -546,7 +546,7 @@ impl Compiler {
         // Lower to HIR with base_dir
         let lower_result = hir_lower.lower_program_with_base_dir(program, base_dir, source, stdlib_path);
         if has_error_diagnostics(&lower_result.diagnostics) {
-            let errors = convert_hir_diagnostics(&lower_result.diagnostics);
+            let errors = convert_hir_diagnostics(&lower_result.diagnostics, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -557,7 +557,7 @@ impl Compiler {
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
         if !typeck_result.success {
-            let errors = convert_type_errors(&typeck_result.errors);
+            let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -729,7 +729,7 @@ impl Compiler {
         }
 
         if has_error_diagnostics(&lower_result.diagnostics) {
-            let errors = convert_hir_diagnostics(&lower_result.diagnostics);
+            let errors = convert_hir_diagnostics(&lower_result.diagnostics, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -747,7 +747,7 @@ impl Compiler {
         }
 
         if !typeck_result.success {
-            let errors = convert_type_errors(&typeck_result.errors);
+            let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -842,17 +842,38 @@ pub fn convert_parse_warnings(diagnostics: &Vec<parser_base.Diagnostic>) -> Vec<
     warnings
 }
 
+/// Records which file a diagnostic's span points into. `module_names` is
+/// LowerResult.module_names: index 0 is the root file, 1..N are imported
+/// module paths. Spans are offsets into their own module's text, so without
+/// this the reporter would print module errors against the root file (#7).
+fn attach_source_file(ce: &mut error.CompileError, module_names: &Vec<String>, module_index: u32) {
+    if module_index == 0 {
+        return;
+    }
+    let idx = module_index as usize;
+    if idx < module_names.len() {
+        ce.file = Option.Some(module_names[idx].clone());
+    } else {
+        let mut note = common.make_string("internal: diagnostic refers to unknown source module index ");
+        common.append_u32(&mut note, module_index);
+        note.push_str("; location is shown against the root file and may be wrong");
+        ce.notes.push(note);
+    }
+}
+
 /// Converts HIR diagnostics to compile errors.
-pub fn convert_hir_diagnostics(diagnostics: &Vec<hir.Diagnostic>) -> Vec<error.CompileError> {
+pub fn convert_hir_diagnostics(diagnostics: &Vec<hir.Diagnostic>, module_names: &Vec<String>) -> Vec<error.CompileError> {
     let mut errors = Vec.new();
     for i in 0usize..diagnostics.len() {
         let diag = &diagnostics[i];
-        errors.push(error.CompileError.with_code(
+        let mut ce = error.CompileError.with_code(
             error.CompilePhase.Lower,
             diag.message.clone(),
             diag.span,
             common.make_string(hir_diagnostic_code(&diag.code)),
-        ));
+        );
+        attach_source_file(&mut ce, module_names, diag.module_index);
+        errors.push(ce);
     }
     errors
 }
@@ -872,7 +893,7 @@ fn has_error_diagnostics(diagnostics: &Vec<hir.Diagnostic>) -> bool {
 }
 
 /// Converts type errors to compile errors.
-pub fn convert_type_errors(type_errors: &Vec<typeck.TypeError>) -> Vec<error.CompileError> {
+pub fn convert_type_errors(type_errors: &Vec<typeck.TypeError>, module_names: &Vec<String>) -> Vec<error.CompileError> {
     let mut errors = Vec.new();
     for i in 0usize..type_errors.len() {
         let te = &type_errors[i];
@@ -885,6 +906,7 @@ pub fn convert_type_errors(type_errors: &Vec<typeck.TypeError>) -> Vec<error.Com
         for ni in 0usize..te.notes.len() {
             ce.notes.push(te.notes[ni].message.clone());
         }
+        attach_source_file(&mut ce, module_names, te.module_index);
         errors.push(ce);
     }
     errors

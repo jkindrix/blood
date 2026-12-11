@@ -1,0 +1,21 @@
+// COMPILE_FAIL: E0201
+// EXPECT: E0201
+// EXPECT: type mismatch
+// EXPECT: t06_err_module_diag_file_typeck_lib.blood:19:29
+// Library module for t06_err_module_diag_file_typeck (#7). It contains a genuine error; checked
+// on its own it is reported here, at the same file:line:col the importing
+// test expects.
+pub struct Ctx { pub n: i32 }
+
+pub effect E { op e() -> i32; }
+
+fn takes_shared(c: &Ctx) -> i32 { c.n }
+
+pub deep handler H for E {
+    let ctx: *mut Ctx
+    return(x) { x }
+    op e() {
+        let c: &mut Ctx = @unsafe { &mut *ctx };
+        resume(takes_shared(c))
+    }
+}

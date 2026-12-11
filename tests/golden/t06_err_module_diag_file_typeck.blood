@@ -1,0 +1,15 @@
+// COMPILE_FAIL: E0201
+// EXPECT: E0201
+// EXPECT: t06_err_module_diag_file_typeck_lib.blood:19:29
+// Regression for #7: an error inside an imported module must be reported
+// against that module's file and position, not the root file.
+mod t06_err_module_diag_file_typeck_lib;
+use t06_err_module_diag_file_typeck_lib.E;
+
+fn body() -> i32 / {E} { perform t06_err_module_diag_file_typeck_lib.E.e() }
+
+fn main() -> i32 {
+    let mut c = t06_err_module_diag_file_typeck_lib.Ctx { n: 1 };
+    let p: *mut t06_err_module_diag_file_typeck_lib.Ctx = @unsafe { &mut c as *mut t06_err_module_diag_file_typeck_lib.Ctx };
+    with t06_err_module_diag_file_typeck_lib.H { ctx: p } handle { body() }
+}

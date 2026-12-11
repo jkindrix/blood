@@ -1,0 +1,11 @@
+// COMPILE_FAIL: E0229
+// EXPECT: E0229
+// EXPECT: undefined name
+// EXPECT: t06_err_module_diag_file_lower_lib.blood:9:18
+// Library module for t06_err_module_diag_file_lower (#7). It contains a genuine error; checked
+// on its own it is reported here, at the same file:line:col the importing
+// test expects.
+pub fn g() -> i32 {
+    let x: i32 = undefined_in_module;
+    x
+}

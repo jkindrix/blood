@@ -57,6 +57,11 @@ pub struct Diagnostic {
     pub message: String,
     /// The primary span.
     pub span: common.Span,
+    /// Source module the span belongs to: 0 = root file, 1..N = external
+    /// modules in LowerResult.module_names order. Spans are byte offsets into
+    /// that module's own text, so the reporter needs this to print the right
+    /// file (issue #7).
+    pub module_index: u32,
 }
 
 impl Diagnostic {
@@ -67,6 +72,7 @@ impl Diagnostic {
             code: code,
             message: message,
             span: span,
+            module_index: 0,
         }
     }
 
@@ -77,6 +83,7 @@ impl Diagnostic {
             code: code,
             message: message,
             span: span,
+            module_index: 0,
         }
     }
 }

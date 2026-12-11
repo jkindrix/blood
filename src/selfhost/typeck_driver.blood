@@ -831,6 +831,7 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
         }
         let found_def_id = find_def_id_cached(&result.items, body_entry.body_id, &body_cache);
         checker.current_body_def_id = found_def_id;
+        checker.current_module_index = body_entry.module_index;
         checker.current_effect_row = find_effect_row_cached(&result.items, body_entry.body_id, &body_cache);
         checker.current_effect_type_args = find_effect_type_args_cached(&result.items, body_entry.body_id, &body_cache);
         unify_handler_op_params_cached(&mut checker, &result.items, &body_entry.body, body_entry.body_id, &body_cache);
@@ -895,6 +896,7 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
         }
         let found_def_id = find_def_id_cached(&result.items, body_entry.body_id, &body_cache);
         checker.current_body_def_id = found_def_id;
+        checker.current_module_index = body_entry.module_index;
         checker.current_effect_row = find_effect_row_cached(&result.items, body_entry.body_id, &body_cache);
         checker.current_effect_type_args = find_effect_type_args_cached(&result.items, body_entry.body_id, &body_cache);
         unify_handler_op_params_cached(&mut checker, &result.items, &body_entry.body, body_entry.body_id, &body_cache);
@@ -971,6 +973,8 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
             Option.None => {}
         }
     }
+    // Later checks are not tied to one body; attribute them to the root file.
+    checker.current_module_index = 0;
     let t_p2b_ms = blood_clock_millis() - t_p2b_start;
 
     // Phase 3: Deferred resolution for Infer-receiver calls and field accesses

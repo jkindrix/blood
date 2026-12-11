@@ -331,6 +331,7 @@ pub fn report_type_mismatch(
     found_note.push('`');
 
     let mut err = typeck_types.TypeError.new(typeck_types.TypeErrorKind.TypeMismatch, span);
+    err.module_index = checker.current_module_index;
     err.notes.push(typeck_types.TypeNote.new(expected_note));
     err.notes.push(typeck_types.TypeNote.new(found_note));
     checker.errors.push(err);

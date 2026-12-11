@@ -21,6 +21,9 @@ pub struct TypeError {
     pub span: common.Span,
     /// Additional notes for the error.
     pub notes: Vec<TypeNote>,
+    /// Source module of the body being checked when the error was raised
+    /// (0 = root file); see hir.Diagnostic.module_index (issue #7).
+    pub module_index: u32,
 }
 
 impl TypeError {
@@ -30,6 +33,7 @@ impl TypeError {
             kind: kind,
             span: span,
             notes: Vec.new(),
+            module_index: 0,
         }
     }
 

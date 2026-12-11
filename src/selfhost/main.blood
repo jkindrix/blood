@@ -4164,7 +4164,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
 
     // Check for HIR lowering errors
     if has_error_level(&lower_result.diagnostics) {
-        let hir_errors = driver.convert_hir_diagnostics(&lower_result.diagnostics);
+        let hir_errors = driver.convert_hir_diagnostics(&lower_result.diagnostics, &lower_result.module_names);
         report_phase_errors(expanded_source.as_str(), path, &hir_errors);
         region_deactivate();
         region_destroy(hir_region);
@@ -4221,7 +4221,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
     let typeck_result = typeck_driver.check_lower_result(&lower_result, &skip_modules, expanded_source.as_str());
     let typeck_elapsed = blood_clock_millis() - typeck_start;
     if !typeck_result.success {
-        let type_errors = driver.convert_type_errors(&typeck_result.errors);
+        let type_errors = driver.convert_type_errors(&typeck_result.errors, &lower_result.module_names);
         report_phase_errors(expanded_source.as_str(), path, &type_errors);
         region_deactivate();
         region_deactivate();

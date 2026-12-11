@@ -122,7 +122,12 @@ pub fn lower_program_with_ast_region(program: &ast.Program, base_dir: String, so
 
     // Check for errors from registration
     if ctx.has_errors() {
-        return hir_lower_ctx.LowerResult.failure(ctx.diagnostics);
+        // module_names lets the reporter print errors from imported modules
+        // against their own files (#7), so failures carry it too.
+        let failed_module_names = collect_module_names(&ctx);
+        let mut failed = hir_lower_ctx.LowerResult.failure(ctx.diagnostics);
+        failed.module_names = failed_module_names;
+        return failed;
     }
 
     // Phase 3a: Lower external module declarations using cached parses from Phase 1.
@@ -149,7 +154,12 @@ pub fn lower_program_with_ast_region(program: &ast.Program, base_dir: String, so
 
     // Check for errors from item lowering
     if ctx.has_errors() {
-        return hir_lower_ctx.LowerResult.failure(ctx.diagnostics);
+        // module_names lets the reporter print errors from imported modules
+        // against their own files (#7), so failures carry it too.
+        let failed_module_names = collect_module_names(&ctx);
+        let mut failed = hir_lower_ctx.LowerResult.failure(ctx.diagnostics);
+        failed.module_names = failed_module_names;
+        return failed;
     }
 
     // Phase 4: Lower function bodies to HIR bodies
@@ -191,7 +201,12 @@ pub fn lower_program_with_ast_region(program: &ast.Program, base_dir: String, so
 
     // Check for errors from body lowering
     if ctx.has_errors() {
-        return hir_lower_ctx.LowerResult.failure(ctx.diagnostics);
+        // module_names lets the reporter print errors from imported modules
+        // against their own files (#7), so failures carry it too.
+        let failed_module_names = collect_module_names(&ctx);
+        let mut failed = hir_lower_ctx.LowerResult.failure(ctx.diagnostics);
+        failed.module_names = failed_module_names;
+        return failed;
     }
 
     // Build the Crate
@@ -241,13 +256,7 @@ pub fn lower_program_with_ast_region(program: &ast.Program, base_dir: String, so
     result.thread_local_def_ids = ctx.thread_local_def_ids;
     result.frozen_new_def_ids = ctx.frozen_new_def_ids;
 
-    // Populate module_names: index 0 = "main", 1..N = external module file paths
-    let mut module_names: Vec<String> = Vec.with_capacity(ctx.loaded_modules.len() + 1);
-    module_names.push(common.make_string("main"));
-    for mi in 0usize..ctx.loaded_modules.len() {
-        module_names.push(common.make_string(ctx.loaded_modules[mi].path.as_str()));
-    }
-    result.module_names = module_names;
+    result.module_names = collect_module_names(&ctx);
 
     // Print combined tag→module allocation report if profiling is active.
     // Tag scheme: 1-N = Phase 1 (parse), 1001-N = Phase 3a (decls), 2001-N = Phase 4b (bodies).
@@ -1406,6 +1415,17 @@ struct CachedParsedModule {
     parse: parser.ParseResult,
     def_id: hir_def.DefId,
     is_hash_import: bool,
+}
+
+/// LowerResult.module_names: index 0 = "main", 1..N = external module file
+/// paths in loaded_modules order (the order of ctx.current_module_index).
+fn collect_module_names(ctx: &hir_lower_ctx.LoweringCtx) -> Vec<String> {
+    let mut module_names: Vec<String> = Vec.with_capacity(ctx.loaded_modules.len() + 1);
+    module_names.push(common.make_string("main"));
+    for mi in 0usize..ctx.loaded_modules.len() {
+        module_names.push(common.make_string(ctx.loaded_modules[mi].path.as_str()));
+    }
+    module_names
 }
 
 /// Collects info about all external modules.
