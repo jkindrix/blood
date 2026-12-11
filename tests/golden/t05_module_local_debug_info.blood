@@ -1,0 +1,19 @@
+// Test: named locals in an imported module's functions (multi-module debug info)
+// Regression for #10: their DILocalVariable `type:` pointed at a module-flags
+// node, so LLVM rejected and dropped ALL debug info for the program. The golden
+// harness discards compiler stderr, so this test exercises the path; the
+// "ignoring invalid debug info" warning itself is checked with opt/llc.
+// EXPECT: 15
+// EXPECT: 21
+mod t05_module_local_debug_info_lib;
+
+fn main() -> i32 {
+    let s: i32 = t05_module_local_debug_info_lib.sum_to(5);
+    println_int(s);
+    let p = t05_module_local_debug_info_lib.make_pair(7);
+    let combined: i64 = (p.a as i64) + p.b;
+    println_i64(combined);
+    if s != 15 { return 1; }
+    if combined != 21 { return 2; }
+    0
+}
