@@ -507,6 +507,12 @@ pub struct CodegenCtx {
     pub unchecked_active: Vec<bool>,
     /// Current function's DISubprogram metadata ID (0 = none).
     pub debug_subprogram_id: u32,
+    /// DIFile metadata ID of the current function's source module (0 = none).
+    /// Set by setup_debug_function; DILocalVariables use it as their `file:`.
+    pub debug_file_id: u32,
+    /// Metadata ID of the shared DIBasicType node (0 = debug info off).
+    /// Set by init_debug_info; must match emit_debug_metadata's layout.
+    pub debug_basic_type_id: u32,
     /// Current function's DILocation metadata ID for instructions (0 = none).
     pub debug_location_id: u32,
     /// Last emitted source line (to avoid duplicate DILocation allocation).
@@ -819,6 +825,8 @@ impl CodegenCtx {
             deferred_entry_allocas: Vec.new(),
             unchecked_active: vec_bool_5_false(),
             debug_subprogram_id: 0,
+            debug_file_id: 0,
+            debug_basic_type_id: 0,
             debug_location_id: 0,
             debug_last_line: 0,
             debug_metadata_counter: 0,
@@ -947,6 +955,8 @@ impl CodegenCtx {
             deferred_entry_allocas: Vec.new(),
             unchecked_active: vec_bool_5_false(),
             debug_subprogram_id: 0,
+            debug_file_id: 0,
+            debug_basic_type_id: 0,
             debug_location_id: 0,
             debug_last_line: 0,
             debug_metadata_counter: 0,
@@ -1689,6 +1699,7 @@ impl CodegenCtx {
     pub fn setup_debug_function(self: &mut CodegenCtx, fn_name: &str, source_line: u32, module_index: u32, module_count: u32) {
         if self.debug_source_file.len() == 0 {
             self.debug_subprogram_id = 0;
+            self.debug_file_id = 0;
             self.debug_location_id = 0;
             self.debug_last_line = 0;
             return;
@@ -1700,6 +1711,7 @@ impl CodegenCtx {
         // Compute IDs: file_id = module_index + 1, subroutine = N+1, empty = N+2
         let n: u32 = if module_count > 0 { module_count } else { 1 };
         let file_id: u32 = if module_index < n { module_index + 1 } else { 1 };
+        self.debug_file_id = file_id;
         let subroutine_id: u32 = n + 1;
         let empty_id: u32 = n + 2;
         let had_temp = self.fn_temp_region != 0;
@@ -1745,6 +1757,7 @@ impl CodegenCtx {
         // Reserve IDs: !0=CompileUnit, !1..!N=DIFile per module,
         // !(N+1)=SubroutineType, !(N+2)=empty, !(N+3-4)=flags, !(N+5)=BasicType
         let n: u32 = if module_count > 0 { module_count } else { 1 };
+        self.debug_basic_type_id = debug_basic_type_md_id(n);
         self.debug_metadata_counter = n + 6;
     }
 
@@ -1758,7 +1771,7 @@ impl CodegenCtx {
         let empty_id: u32 = n + 2;
         let flag1_id: u32 = n + 3;
         let flag2_id: u32 = n + 4;
-        let basic_id: u32 = n + 5;
+        let basic_id: u32 = debug_basic_type_md_id(n);
         let mut out = String.new();
         out.push_str("\n; Debug metadata\n");
         out.push_str("!llvm.dbg.cu = !{!0}\n");
@@ -1868,9 +1881,13 @@ impl CodegenCtx {
         md.push_str(var_name);
         md.push_str("\", scope: !");
         md.push_str(codegen_types.format_u64(self.debug_subprogram_id as u64).as_str());
-        md.push_str(", file: !1, line: ");
+        md.push_str(", file: !");
+        md.push_str(codegen_types.format_u64(self.debug_file_id as u64).as_str());
+        md.push_str(", line: ");
         md.push_str(codegen_types.format_u64(line as u64).as_str());
-        md.push_str(", type: !6)\n");
+        md.push_str(", type: !");
+        md.push_str(codegen_types.format_u64(self.debug_basic_type_id as u64).as_str());
+        md.push_str(")\n");
         self.debug_metadata.push(md);
         if had_temp { region_activate(self.fn_temp_region); }
         // Emit llvm.dbg.declare intrinsic call
@@ -3470,6 +3487,8 @@ impl CodegenCtx {
             deferred_entry_allocas: Vec.new(),
             unchecked_active: vec_bool_5_false(),
             debug_subprogram_id: 0,
+            debug_file_id: 0,
+            debug_basic_type_id: 0,
             debug_location_id: 0,
             debug_last_line: 0,
             debug_metadata_counter: 0,
@@ -3667,6 +3686,17 @@ pub fn remap_string_labels(ir: &String, remaps: &Vec<StringRemap>) -> String {
 }
 
 /// Extract the filename portion from a path (after last '/') into a String.
+/// Metadata ID of the DIBasicType node in the fixed debug-metadata prefix
+/// that emit_debug_metadata writes for `n` modules:
+/// !0 CompileUnit, !1..!n DIFile, !(n+1) SubroutineType, !(n+2) empty tuple,
+/// !(n+3)/!(n+4) module flags, !(n+5) DIBasicType.
+/// Shared by init_debug_info and emit_debug_metadata so DILocalVariable
+/// type refs cannot drift from the emitted layout (issue #10: a hardcoded
+/// `!6` pointed at a module flag whenever n > 1).
+fn debug_basic_type_md_id(n: u32) -> u32 {
+    n + 5
+}
+
 fn extract_filename_string(path: &str) -> String {
     let pb = path.as_bytes();
     let mut last_slash: i64 = -1;

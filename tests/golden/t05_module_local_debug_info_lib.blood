@@ -1,0 +1,27 @@
+// COMPILE_FAIL: no main function (library module for t05_module_local_debug_info)
+// EXPECT: main function not found
+
+pub struct Pair {
+    pub a: i32,
+    pub b: i64,
+}
+
+/// Functions in an imported module with named locals: each local gets a
+/// DILocalVariable whose `file:`/`type:` refs must point at this module's
+/// DIFile and the DIBasicType node (#10).
+pub fn sum_to(n: i32) -> i32 {
+    let mut total: i32 = 0;
+    let mut i: i32 = 1;
+    while i <= n {
+        total = total + i;
+        i = i + 1;
+    }
+    total
+}
+
+pub fn make_pair(x: i32) -> Pair {
+    let doubled: i64 = (x as i64) * 2;
+    let ok: bool = doubled > 0;
+    let p = Pair { a: x, b: if ok { doubled } else { 0 } };
+    p
+}
