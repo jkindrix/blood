@@ -24,7 +24,7 @@ Blood synthesizes five cutting-edge programming language innovations:
 fails if a claim here has drifted from reality. The numbers above were wrong for months
 before that check existed.
 
-The self-hosted compiler passes **713/713 golden tests**, and 28 of the 30 real programs in [`corpus/`](corpus/) compile. It compiles itself through a three-generation byte-identical bootstrap, and the resulting binary has no Rust runtime dependency — the seed is self-sufficient and requires only LLVM 18 on the host.
+The self-hosted compiler passes **714/714 golden tests**, and 28 of the 30 real programs in [`corpus/`](corpus/) compile. It compiles itself through a three-generation byte-identical bootstrap, and the resulting binary has no Rust runtime dependency — the seed is self-sufficient and requires only LLVM 18 on the host.
 
 | Component | Status | Details |
 |-----------|--------|---------|
