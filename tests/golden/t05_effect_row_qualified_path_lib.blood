@@ -1,0 +1,12 @@
+// COMPILE_FAIL: no main function (library module for t05_effect_row_qualified_path)
+// EXPECT: main function not found
+
+/// An effect named from another module by qualified path in an effect row.
+pub effect Counter {
+    op tick() -> i32;
+}
+
+/// A non-effect item, for the qualified "not an effect type" diagnostic test.
+pub struct Plain {
+    pub x: i32,
+}

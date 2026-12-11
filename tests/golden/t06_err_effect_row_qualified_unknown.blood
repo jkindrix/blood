@@ -1,0 +1,14 @@
+// COMPILE_FAIL: E0203
+// EXPECT: E0203
+// EXPECT: unknown effect
+// Test: a qualified effect-row path that names nothing must still be rejected
+// (companion to t05_effect_row_qualified_path, #8).
+mod t05_effect_row_qualified_path_lib;
+
+fn f() -> i32 / {t05_effect_row_qualified_path_lib.Missing} {
+    0
+}
+
+fn main() -> i32 {
+    0
+}
