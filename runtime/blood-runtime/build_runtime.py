@@ -168,12 +168,16 @@ def process_ir(input_path, output_path):
     impl_lines.append('}\n')
 
     # println_bool(i1) -> void : print "true" or "false" with newline
+    # Must fflush like every other printf-based builtin: print_str/println_str
+    # write(2) straight to fd 1, so unflushed stdio output would appear after
+    # later print_str output whenever stdout is not a terminal (issue #9).
     impl_lines.append('@.str_true = private unnamed_addr constant [5 x i8] c"true\\00"\n')
     impl_lines.append('@.str_false = private unnamed_addr constant [6 x i8] c"false\\00"\n')
     impl_lines.append('define void @println_bool(i1 %val) {\n')
     impl_lines.append('  %str = select i1 %val, ptr @.str_true, ptr @.str_false\n')
     impl_lines.append('  call i32 (ptr, ...) @printf(ptr %str)\n')
     impl_lines.append('  call i32 @putchar(i32 10)\n')
+    impl_lines.append('  call i32 @fflush(ptr null)\n')
     impl_lines.append('  ret void\n')
     impl_lines.append('}\n')
     if 'putchar' not in remaining_declares and 'putchar' not in defined:
