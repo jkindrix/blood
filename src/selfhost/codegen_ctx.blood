@@ -3685,7 +3685,6 @@ pub fn remap_string_labels(ir: &String, remaps: &Vec<StringRemap>) -> String {
     result
 }
 
-/// Extract the filename portion from a path (after last '/') into a String.
 /// Metadata ID of the DIBasicType node in the fixed debug-metadata prefix
 /// that emit_debug_metadata writes for `n` modules:
 /// !0 CompileUnit, !1..!n DIFile, !(n+1) SubroutineType, !(n+2) empty tuple,
@@ -3697,6 +3696,7 @@ fn debug_basic_type_md_id(n: u32) -> u32 {
     n + 5
 }
 
+/// Extract the filename portion from a path (after last '/') into a String.
 fn extract_filename_string(path: &str) -> String {
     let pb = path.as_bytes();
     let mut last_slash: i64 = -1;
