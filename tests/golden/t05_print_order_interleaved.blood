@@ -1,0 +1,20 @@
+// Test: printf-backed print builtins stay ordered with write(2)-backed print_str
+// Regression for #9: println_bool did not fflush, so its output appeared after
+// later print_str output whenever stdout was a pipe.
+// EXPECT: A=true
+// EXPECT: B=false
+// EXPECT: C=7
+// EXPECT: D=8
+// EXPECT: E
+fn main() -> i32 {
+    print_str("A=");
+    println_bool(true);
+    print_str("B=");
+    println_bool(false);
+    print_str("C=");
+    println_i64(7);
+    print_str("D=");
+    println_int(8);
+    println_str("E");
+    0
+}
