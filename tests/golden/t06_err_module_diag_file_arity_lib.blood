@@ -1,0 +1,12 @@
+// COMPILE_FAIL: E0211
+// EXPECT: E0211
+// EXPECT: wrong number of arguments
+// EXPECT: t06_err_module_diag_file_arity_lib.blood:11:5
+// Library module for t06_err_module_diag_file_arity (#7). It contains a genuine error; checked
+// on its own it is reported here, at the same file:line:col the importing
+// test expects.
+fn two(a: i32, b: i32) -> i32 { a + b }
+
+pub fn g() -> i32 {
+    two(1)
+}

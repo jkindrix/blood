@@ -8,6 +8,7 @@ module blood.reporter;
 
 mod common;
 mod error;
+mod source;
 mod driver;
 
 // ============================================================
@@ -95,6 +96,17 @@ impl ErrorReporter {
 
     /// Formats a compile error as a string.
     pub fn format_error(self: &ErrorReporter, error: &error.CompileError) -> String {
+        // An error raised inside an imported module carries that module's
+        // path; its span is an offset into that file, not into self.source.
+        match &error.file {
+            &Option.Some(ref path) => {
+                if path.as_str() != self.filename.as_str() {
+                    return format_error_in_file(error, path.as_str(), self.use_colors);
+                }
+            }
+            &Option.None => {}
+        }
+
         let mut output = String.new();
 
         // Error header
@@ -124,14 +136,23 @@ impl ErrorReporter {
                 output.push_str("  --> ");
                 output.push_str(self.filename.as_str());
                 output.push(':');
-                let (line, col) = self.offset_to_line_col(span.start);
-                common.append_u32(&mut output, line);
-                output.push(':');
-                common.append_u32(&mut output, col);
-                output.push('\n');
+                if self.source.len() == 0 {
+                    // No text to map offsets against (file could not be read):
+                    // use the lexer's line/column and omit the source excerpt.
+                    common.append_u32(&mut output, span.line);
+                    output.push(':');
+                    common.append_u32(&mut output, span.column);
+                    output.push('\n');
+                } else {
+                    let (line, col) = self.offset_to_line_col(span.start);
+                    common.append_u32(&mut output, line);
+                    output.push(':');
+                    common.append_u32(&mut output, col);
+                    output.push('\n');
 
-                // Source context
-                self.append_source_context(&mut output, span, line);
+                    // Source context
+                    self.append_source_context(&mut output, span, line);
+                }
             }
             &Option.None => {}
         }
@@ -310,6 +331,19 @@ pub fn format_errors_simple(errors: &Vec<error.CompileError>) -> String {
 // ============================================================
 // Check Result Formatting
 // ============================================================
+
+/// Formats an error whose span belongs to `path` (an imported module) by
+/// re-reading that file, so the location and excerpt come from the right text.
+fn format_error_in_file(error: &error.CompileError, path: &str, use_colors: bool) -> String {
+    let read_result = source.read_file(path);
+    let content = match &read_result.content {
+        &Option.Some(ref c) => common.make_string(c.as_str()),
+        &Option.None => String.new(),
+    };
+    let mut module_reporter = ErrorReporter.new(content.as_str(), path);
+    module_reporter.use_colors = use_colors;
+    module_reporter.format_error(error)
+}
 
 /// Formats a check result.
 pub fn format_check_result(result: &driver.CheckResult, source: &str, filename: &str) -> String {

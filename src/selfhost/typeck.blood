@@ -340,6 +340,9 @@ pub struct TypeChecker {
     /// Current body's DefId for scoping method/field resolutions.
     /// Set before type-checking each function body.
     pub current_body_def_id: u32,
+    /// Source module index of the body being checked (0 = root file).
+    /// Set alongside current_body_def_id; stamped onto every TypeError.
+    pub current_module_index: u32,
     /// Current function's effect row, for checking undeclared perform operations.
     pub current_effect_row: Vec<u32>,
     /// Type arguments for each effect in current_effect_row (parallel array).
@@ -520,6 +523,7 @@ impl TypeChecker {
             field_resolutions: Vec.new(),
             pending_method_calls: Vec.new(),
             current_body_def_id: 0,
+            current_module_index: 0,
             current_effect_row: Vec.new(),
             current_effect_type_args: Vec.new(),
             in_handler: false,
@@ -608,6 +612,7 @@ impl TypeChecker {
             field_resolutions: Vec.new(),
             pending_method_calls: Vec.new(),
             current_body_def_id: 0,
+            current_module_index: 0,
             current_effect_row: Vec.new(),
             current_effect_type_args: Vec.new(),
             in_handler: false,
@@ -721,13 +726,15 @@ impl TypeChecker {
 
     /// Reports a type error.
     pub fn error(self: &mut Self, kind: typeck_types.TypeErrorKind, span: common.Span) {
-        let err = typeck_types.TypeError.new(kind, span);
+        let mut err = typeck_types.TypeError.new(kind, span);
+        err.module_index = self.current_module_index;
         self.errors.push(err);
     }
 
     /// Reports a type error with an additional context note.
     pub fn error_with_note(self: &mut Self, kind: typeck_types.TypeErrorKind, span: common.Span, note: String) {
         let mut err = typeck_types.TypeError.new(kind, span);
+        err.module_index = self.current_module_index;
         let n = typeck_types.TypeNote.new(note);
         err.notes.push(n);
         self.errors.push(err);

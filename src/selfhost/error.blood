@@ -54,6 +54,9 @@ pub struct CompileError {
     pub code: Option<String>,
     /// Contextual notes.
     pub notes: Vec<String>,
+    /// Path of the file `span` points into, when it is not the file being
+    /// compiled (an imported module). None = the root file (issue #7).
+    pub file: Option<String>,
 }
 
 impl CompileError {
@@ -65,6 +68,7 @@ impl CompileError {
             span: Option.None,
             code: Option.None,
             notes: Vec.new(),
+            file: Option.None,
         }
     }
 
@@ -76,6 +80,7 @@ impl CompileError {
             span: Option.Some(span),
             code: Option.None,
             notes: Vec.new(),
+            file: Option.None,
         }
     }
 
@@ -87,6 +92,7 @@ impl CompileError {
             span: Option.Some(span),
             code: Option.Some(code),
             notes: Vec.new(),
+            file: Option.None,
         }
     }
 }

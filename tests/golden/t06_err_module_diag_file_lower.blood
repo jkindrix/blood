@@ -1,0 +1,11 @@
+// COMPILE_FAIL: E0229
+// EXPECT: E0229
+// EXPECT: t06_err_module_diag_file_lower_lib.blood:9:18
+// Regression for #7: an error inside an imported module must be reported
+// against that module's file and position, not the root file.
+mod t06_err_module_diag_file_lower_lib;
+
+fn main() -> i32 {
+    println_int(t06_err_module_diag_file_lower_lib.g());
+    0
+}

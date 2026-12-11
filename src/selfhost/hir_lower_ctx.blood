@@ -659,13 +659,15 @@ impl LoweringCtx {
 
     /// Reports an error diagnostic.
     pub fn error(self: &mut Self, code: hir.DiagnosticCode, message: String, span: common.Span) {
-        let diag = hir.Diagnostic.error(code, message, span);
+        let mut diag = hir.Diagnostic.error(code, message, span);
+        diag.module_index = self.current_module_index;
         self.diagnostics.push(diag);
     }
 
     /// Reports a warning diagnostic.
     pub fn warning(self: &mut Self, code: hir.DiagnosticCode, message: String, span: common.Span) {
-        let diag = hir.Diagnostic.warning(code, message, span);
+        let mut diag = hir.Diagnostic.warning(code, message, span);
+        diag.module_index = self.current_module_index;
         self.diagnostics.push(diag);
     }
 
