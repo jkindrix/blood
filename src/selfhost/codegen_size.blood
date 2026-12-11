@@ -1173,3 +1173,18 @@ fn trim_whitespace(s: &str) -> String {
 
     substring(s, start, end)
 }
+
+/// Number of 8-byte slots a handler state field of type `ty` occupies.
+///
+/// Handler state layout (the one every reader and writer must use, #5):
+/// each field starts on an 8-byte boundary and occupies ceil(size / 8) i64
+/// slots, so field N's byte offset is 8 * (sum of the slot counts of fields
+/// 0..N). This is what the op-body field loads (codegen_stmt), the resume
+/// writeback (codegen_term), the general return/finally wrappers and the
+/// return-clause fast paths (main_handler) and the PushHandler shadow size
+/// all assume.
+pub fn handler_state_field_slots(ctx: &mut codegen_ctx.CodegenCtx, ty: type_intern.TyId) -> u64 {
+    let llvm_ty = type_to_llvm_with_ctx_id(ctx, ty);
+    let size = llvm_type_size(llvm_ty.as_str());
+    (size + 7) / 8
+}
