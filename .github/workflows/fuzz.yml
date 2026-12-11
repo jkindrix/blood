@@ -34,7 +34,7 @@ env:
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +93,7 @@ jobs:
   # Quick smoke test on PRs
   fuzz-smoke:
     name: Fuzz Smoke Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.event_name == 'pull_request'
 
     steps:
@@ -132,7 +132,7 @@ jobs:
   # Report crashes
   report-crashes:
     name: Report Crashes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: fuzz
     if: always()
 

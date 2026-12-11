@@ -3,7 +3,7 @@ name: CI
 # Auto-runs disabled 2026-04-23 to control GitHub Actions cost on this private
 # repo. The local `./build_selfhost.sh gate` produces a byte-identical three-gen
 # bootstrap and is authoritative; CI's remaining value is verifying the
-# ubuntu-latest 16 GB RAM profile (see BLOOD_EXTRA_COMPILER_FLAGS=--no-parallel
+# ubuntu-24.04 16 GB RAM profile (see BLOOD_EXTRA_COMPILER_FLAGS=--no-parallel
 # in the selfhost job), cross-platform test matrix when it works, and the
 # property tests. None of those have been catching anything the local gate
 # missed recently. Re-enable by restoring the `push:` / `pull_request:`
@@ -28,7 +28,7 @@ jobs:
   # Fast checks that don't need LLVM
   check:
     name: Check & Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -117,13 +117,13 @@ jobs:
   # Self-hosted compiler: three-generation byte-identical bootstrap
   selfhost:
     name: Selfhost Bootstrap + Golden Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Use the committed runtime archive for linking
       RUNTIME_A: ${{ github.workspace }}/bootstrap/libblood_runtime_blood.a
       # Suppress build-time regression alarm (CI hardware differs from dev machine)
       BLOOD_NO_PERF_ALARM: 1
-      # ubuntu-latest has 16 GB RAM. Parallel codegen (4 workers) drives
+      # ubuntu-24.04 has 16 GB RAM. Parallel codegen (4 workers) drives
       # peak RSS to ~13 GB and thrashes swap near the end of pass 2, after
       # which the runner's heartbeat misses and the job is SIGTERM'd. Force
       # sequential codegen in CI: ~6 min/build instead of ~2, but fits.
@@ -188,7 +188,7 @@ jobs:
   # Property-based tests (longer running)
   property-tests:
     name: Property Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -204,7 +204,7 @@ jobs:
   # Benchmarks (compile check + regression detection)
   benchmarks:
     name: Benchmarks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

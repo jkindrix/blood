@@ -29,7 +29,7 @@ env:
 jobs:
   static:
     name: Static gates (no build)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -44,11 +44,11 @@ jobs:
 
   bootstrap:
     name: Bootstrap + goldens + corpus
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RUNTIME_A: ${{ github.workspace }}/bootstrap/libblood_runtime_blood.a
       BLOOD_NO_PERF_ALARM: 1
-      # ubuntu-latest has 16 GB. Parallel codegen (4 workers) peaks near 13 GB
+      # ubuntu-24.04 has 16 GB. Parallel codegen (4 workers) peaks near 13 GB
       # and gets SIGTERM'd right before link. Sequential is ~3x slower but fits.
       BLOOD_EXTRA_COMPILER_FLAGS: --no-parallel
     steps:
