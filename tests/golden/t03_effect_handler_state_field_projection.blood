@@ -1,0 +1,41 @@
+// Test: field access through a handler state field inside an op body
+// Regression for #5: a projection such as `st.n` on the op's state local was
+// addressed relative to the local's alloca (which holds the state pointer)
+// instead of the state itself, so writes clobbered that pointer and reads
+// returned garbage. Covers a struct-valued field and a `&mut` field.
+// EXPECT: 2
+// EXPECT: 3
+// EXPECT: 2
+// EXPECT: 2
+
+struct Ctx { n: i32 }
+
+effect M { op bump() -> i32; }
+
+deep handler ByValue for M {
+    let mut st: Ctx
+    return(x) { x }
+    op bump() { st.n += 1; resume(st.n) }
+}
+
+deep handler ByRef for M {
+    let st: &mut Ctx
+    return(x) { x }
+    op bump() { st.n += 1; resume(st.n) }
+}
+
+fn once() -> i32 / {M} { perform M.bump() }
+
+fn twice() -> i32 / {M} { perform M.bump(); perform M.bump() }
+
+fn main() -> i32 {
+    let a: i32 = with ByValue { st: Ctx { n: 1 } } handle { once() };
+    println_int(a);
+    let b: i32 = with ByValue { st: Ctx { n: 1 } } handle { twice() };
+    println_int(b);
+    let mut c = Ctx { n: 1 };
+    let r: i32 = with ByRef { st: &mut c } handle { once() };
+    println_int(r);
+    println_int(c.n);
+    0
+}

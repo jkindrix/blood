@@ -2394,6 +2394,15 @@ pub fn emit_allocas_with_escapes(
         if ctx.is_handler_state_ptr(local_id) {
             let ptr_ty = common.make_string("ptr");
             emit_stack_local(ctx, &name_cg, &ptr_ty);
+        } else if ctx.is_handler_state_field(local_id) {
+            // Handler op state field locals (fields 1..N) are loaded from the
+            // state at function entry and written back to it before resume
+            // (emit_handler_state_writeback). The state is their storage; the
+            // local is a working copy and must be a plain stack slot. If escape
+            // analysis put it in a region, the alloca would hold a heap pointer
+            // (allocated after entry when deferred to RegionEnter) and the
+            // entry load would overwrite that pointer with the field value (#5).
+            emit_stack_local(ctx, &name_cg, &ty_str);
         } else if codegen_size.type_size_with_ctx_id(ctx, local.ty) == 0 {
             // Zero-sized types need no allocation — use stack alloca (no-op at runtime)
             emit_stack_local(ctx, &name_cg, &ty_str);

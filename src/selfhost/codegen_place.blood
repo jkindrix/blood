@@ -774,9 +774,16 @@ pub fn emit_place_addr(
     // Region/persistent auto-deref: if the local is heap-allocated via region/persistent
     // and there are projections, load the heap pointer first. The alloca only holds a ptr
     // to the heap; projections must start from the heap data.
+    // Handler op state locals are the same shape: their alloca holds a pointer to
+    // the state field (the handler's state shadow), while their type is the
+    // field's own type. Without this load, `st.n` in an op body addressed the
+    // alloca itself, so state field writes clobbered the stored pointer and
+    // reads returned garbage (#5). A reference-typed field (`st: &mut T`) is
+    // then peeled by the ref auto-deref below, from the state slot.
     if place.projection.len() > 0
         && !place.is_static()
-        && (ctx.is_region_allocated(place.local) || ctx.is_persistent_allocated(place.local))
+        && (ctx.is_region_allocated(place.local) || ctx.is_persistent_allocated(place.local)
+            || ctx.is_handler_state_ptr(place.local))
     {
         let loaded = ctx.fresh_temp_cg();
         ctx.emit_load_cg2(&loaded, "ptr", &current);
@@ -1166,11 +1173,11 @@ pub fn emit_place_addr(
                     // When the local is a reference to a Vec (LLVM type "ptr") and there's
                     // no preceding Deref projection, current points to the alloca containing
                     // the reference. Load through the reference first to get the Vec struct address.
-                    // Handler state ptr locals also need this: their alloca is ptr (holding a
-                    // pointer to the state shadow), but get_local_type returns the value type.
+                    // (Handler state ptr locals were special-cased here; their state pointer
+                    // is now loaded once for every projection kind at the top of this function.)
                     if i == 0 {
                         let local_llvm_ty = ctx.get_local_type(place.local);
-                        if string_eq_str(local_llvm_ty.as_str(), "ptr") || ctx.is_handler_state_ptr(place.local) {
+                        if string_eq_str(local_llvm_ty.as_str(), "ptr") {
                             let vec_ptr = ctx.fresh_temp_cg();
                             ctx.emit_load_cg2(&vec_ptr, "ptr", &current);
                             current = vec_ptr;

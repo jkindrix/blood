@@ -1,0 +1,75 @@
+// Test: handler state with several fields where some are larger than 8 bytes
+// Regression for #5: the `with H { ... }` initializer laid state field N at
+// byte N*8, while op bodies (and the state shadow size) used cumulative
+// 8-byte-rounded field sizes, so any field after a String/Vec was misplaced.
+// EXPECT: 2
+// EXPECT: 5
+// EXPECT: 3
+// EXPECT: 2
+// EXPECT: 3
+// EXPECT: 7
+
+effect M {
+    op get_len() -> i32;
+    op get_k() -> i32;
+    op name_len() -> i32;
+}
+
+deep handler H for M {
+    let v: Vec<String>
+    let k: i32
+    let name: String
+    return(x) { x }
+    op get_len() { resume(v.len() as i32) }
+    op get_k() { resume(k) }
+    op name_len() { resume(name.len() as i32) }
+}
+
+fn body() -> i32 / {M} {
+    println_int(perform M.get_len());
+    println_int(perform M.get_k());
+    println_int(perform M.name_len());
+    0
+}
+
+effect N { op n() -> i32; }
+
+// Two String fields: reading the second one used to segfault.
+deep handler Two for N {
+    let a: String
+    let b: String
+    return(x) { x }
+    op n() { resume(b.len() as i32) }
+}
+
+fn body_n() -> i32 / {N} { perform N.n() }
+
+effect T { op tick() -> i32; }
+
+// An i32 field after a String, read by a `return(x) { count }` clause:
+// exercises the return-clause fast path's slot offset.
+deep handler Count for T {
+    let label: String
+    let mut count: i32
+    return(x) { count }
+    op tick() { count = count + 1; resume(count) }
+}
+
+fn body_t() -> i32 / {T} {
+    perform T.tick();
+    perform T.tick();
+    perform T.tick()
+}
+
+fn main() -> i32 {
+    let mut s: Vec<String> = Vec.new();
+    s.push(String.from("a"));
+    s.push(String.from("b"));
+    let r: i32 = with H { v: s, k: 5, name: String.from("xyz") } handle { body() };
+    let two: i32 = with Two { a: String.from("xyz"), b: String.from("qq") } handle { body_n() };
+    println_int(two);
+    let c: i32 = with Count { label: String.from("counter"), count: 0 } handle { body_t() };
+    println_int(c);
+    println_int(r + two + c + 2);
+    0
+}
