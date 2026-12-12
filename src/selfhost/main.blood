@@ -4368,6 +4368,22 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
         return false;
     }
 
+    // Non-fatal codegen errors did not stop the build, but each one means codegen
+    // fell back to a placeholder value. Report them rather than dropping them.
+    for ei in 0usize..ctx.codegen_errors.len() {
+        let cge = &ctx.codegen_errors[ei];
+        eprint_str("warning: [");
+        eprint_str(codegen_ctx.error_kind_code(&cge.kind));
+        eprint_str("] ");
+        eprint_str(cge.message.as_str());
+        eprint_str("\n");
+        for ni in 0usize..cge.notes.len() {
+            eprint_str("    note: ");
+            eprint_str(cge.notes[ni].message.as_str());
+            eprint_str("\n");
+        }
+    }
+
     // Split monolithic IR into per-module files (if requested).
     // Must happen before region destroys — ctx.fn_signatures are in codegen_region.
     if args.split_modules {
