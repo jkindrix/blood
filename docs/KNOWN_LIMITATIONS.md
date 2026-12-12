@@ -172,11 +172,13 @@ Bodies in imported modules are type-checked in Phase 2b of `typeck_driver.blood`
 contain a type error, compile, and run with wrong behavior. They are now printed as
 warnings with the module's file and line, and the build continues.
 
-They are not errors yet because the compiler's own source has 30 of them: about 23 pass
-`&mut T` where `&T` is expected (rejected as E0201 in a single file; whether Blood should
-allow this coercion needs a design note), one assigns `usize` to `u32`
-(`parser.blood:148`), one is a non-exhaustive `match` (`typeck.blood:2333`), and three
-print garbled type names (`validate_mir.blood:457`, `mir_lower_expr.blood:3430`,
+They are not errors yet because the compiler's own source has 28 of them (30 when this
+landed; a `usize`-to-`u32` assignment in `parser.blood` and a non-exhaustive `match` in
+`typeck.blood`'s `type_is_freeze` have since been fixed). 23 pass `&mut T` where `&T` is
+expected (rejected as E0201 in a single file; whether Blood should allow this coercion
+needs a design note). Two shift a `u64` by a `u32` (`hashmap.blood:442`,
+`type_intern.blood:274`): the type checker requires both shift operands to have the same
+type, and the spec does not say whether they must. Three print garbled type names (`validate_mir.blood:457`, `mir_lower_expr.blood:3430`,
 `codegen.blood:278`), which may be false positives from Phase 2b scope handling. Once
 these are resolved, the warnings become errors.
 
