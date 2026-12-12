@@ -1,6 +1,6 @@
 # Markdown to HTML
 
-This is a **Markdown to HTML** converter written entirely in [Blood](https://blood-lang.org).
+This is a **Markdown to HTML** converter written entirely in [Blood](https://github.com/jkindrix/blood).
 
 It handles *italic*, **bold**, and `code spans` inline.
 

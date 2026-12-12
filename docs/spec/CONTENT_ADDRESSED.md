@@ -2083,7 +2083,7 @@ build:
       | blood compile --incremental
 
     # Publish to shared cache
-    - blood publish --to=cache.blood-lang.org
+    - blood publish --to=cache.example.com
 
 deploy:
   steps:
@@ -2174,7 +2174,7 @@ Marrow connects to **Bloodbank**, the distributed code registry:
 
 ```bash
 # Publish to Bloodbank
-$ marrow publish --to=bloodbank.blood-lang.org
+$ marrow publish --to=bloodbank.example.com
 Publishing 42 definitions...
   #a7f2k9m3... (add) - already exists
   #b3c1xp5j... (multiply) - uploaded
@@ -2182,13 +2182,13 @@ Publishing 42 definitions...
 
 # Pull from Bloodbank
 $ marrow pull std
-Fetching std library from bloodbank.blood-lang.org...
+Fetching std library from bloodbank.example.com...
   Downloaded 1,234 definitions
   Verified all hashes
 
 # Search Bloodbank
 $ marrow search "json parser"
-Results from bloodbank.blood-lang.org:
+Results from bloodbank.example.com:
   json.parse : #qr7st8uv (★ 234)
   json.stringify : #xy9ab0cd (★ 234)
   json.Value : #mn3op4rs (★ 234)

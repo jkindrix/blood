@@ -2638,7 +2638,7 @@ internal compiler error: type variable should have been resolved before codegen
   --> bloodc/src/codegen/mod.rs:142
 
 This is a bug in the Blood compiler. Please report it at:
-https://github.com/blood-lang/blood/issues
+https://github.com/jkindrix/blood/issues
 
 Context:
   - type: TypeVar(42)

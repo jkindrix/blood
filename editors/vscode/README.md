@@ -1,6 +1,6 @@
 # Blood Language — VS Code Extension
 
-Language support for the [Blood](https://github.com/blood-lang/blood) programming language.
+Language support for the [Blood](https://github.com/jkindrix/blood) programming language.
 
 ## Features
 

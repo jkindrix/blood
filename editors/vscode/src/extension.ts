@@ -324,7 +324,7 @@ async function provideDocumentFormattingEdits(
 
 async function openDocs(): Promise<void> {
     vscode.env.openExternal(
-        vscode.Uri.parse('https://github.com/blood-lang/blood/tree/main/docs')
+        vscode.Uri.parse('https://github.com/jkindrix/blood/tree/main/docs')
     );
 }
 

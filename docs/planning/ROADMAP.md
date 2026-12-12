@@ -1383,7 +1383,7 @@ After validation completion, document:
 
 ```bash
 # Clone repository
-$ git clone https://github.com/blood-lang/blood
+$ git clone https://github.com/jkindrix/blood
 $ cd blood
 
 # Install Rust

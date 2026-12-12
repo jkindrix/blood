@@ -1220,7 +1220,7 @@ If FFI fails on your platform:
 3. Provide minimal reproduction case
 4. Include compiler and OS version information
 
-File issues at: `https://github.com/blood-lang/blood/issues`
+File issues at: `https://github.com/jkindrix/blood/issues`
 
 ### 9.5 WebAssembly Considerations
 

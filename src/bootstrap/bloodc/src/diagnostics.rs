@@ -624,7 +624,7 @@ impl Ice {
              --> {}:{}\n\
              \n\
              This is a bug in the Blood compiler. Please report it at:\n\
-             https://github.com/blood-lang/blood/issues\n",
+             https://github.com/jkindrix/blood/issues\n",
             self.message, self.file, self.line
         );
 

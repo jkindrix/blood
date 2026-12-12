@@ -33,7 +33,7 @@ use super::hash::ContentHash;
 /// Configuration for a remote cache endpoint.
 #[derive(Debug, Clone)]
 pub struct RemoteCacheConfig {
-    /// Base URL for the cache server (e.g., "https://cache.blood-lang.org").
+    /// Base URL for the cache server (e.g., "https://cache.example.com").
     pub url: String,
     /// Authentication token (if required).
     pub auth_token: Option<String>,

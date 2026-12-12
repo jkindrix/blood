@@ -992,4 +992,4 @@ The naming balances Blood's unique identity with practical developer experience.
 
 *Document Version 3.0 — Updated to properly reflect content-addressed architecture*
 
-*For questions or suggestions, open an issue at github.com/blood-lang/blood*
+*For questions or suggestions, open an issue at github.com/jkindrix/blood*
