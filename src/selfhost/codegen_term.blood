@@ -82,14 +82,17 @@ pub fn emit_terminator(
             //   blood_perform(i64 effect_id, i32 op_index, ptr args, i64 arg_count, i64 continuation)
             let effect_id_val = codegen_types.format_u64(effect_id.index as u64);
             // op_index in MIR is the op_name symbol index; resolve to positional index
-            let resolved_op_index = ctx.resolve_op_index(effect_id.index, op_index);
-            if resolved_op_index == 0 && op_index != 0 {
-                let mut err_msg = common.make_string("effect op resolution returned fallback 0 for effect_def_id ");
-                err_msg.push_str(codegen_types.format_u64(effect_id.index as u64).as_str());
-                err_msg.push_str(" op_name_sym ");
-                err_msg.push_str(codegen_types.format_u64(op_index as u64).as_str());
-                ctx.codegen_error(codegen_ctx.CodegenErrorKind.EffectOpLookupFailed, err_msg);
-            }
+            let resolved_op_index = match ctx.resolve_op_index(effect_id.index, op_index) {
+                Option.Some(idx) => idx,
+                Option.None => {
+                    let mut err_msg = common.make_string("effect op lookup failed: no positional index registered for effect_def_id ");
+                    err_msg.push_str(codegen_types.format_u64(effect_id.index as u64).as_str());
+                    err_msg.push_str(" op_name_sym ");
+                    err_msg.push_str(codegen_types.format_u64(op_index as u64).as_str());
+                    ctx.codegen_error(codegen_ctx.CodegenErrorKind.EffectOpLookupFailed, err_msg);
+                    0
+                }
+            };
             let op_index_val = codegen_types.format_u64(resolved_op_index as u64);
             let dest = codegen_place.emit_place_data_ptr(ctx, destination);
 
@@ -2596,14 +2599,17 @@ fn emit_perform_ntr(
 ) {
     let effect_id_val = codegen_types.format_u64(effect_id.index as u64);
 
-    let resolved_op_index = ctx.resolve_op_index(effect_id.index, op_index);
-    if resolved_op_index == 0 && op_index != 0 {
-        let mut err_msg = common.make_string("effect op resolution returned fallback 0 for effect_def_id ");
-        err_msg.push_str(codegen_types.format_u64(effect_id.index as u64).as_str());
-        err_msg.push_str(" op_name_sym ");
-        err_msg.push_str(codegen_types.format_u64(op_index as u64).as_str());
-        ctx.codegen_error(codegen_ctx.CodegenErrorKind.EffectOpLookupFailed, err_msg);
-    }
+    let resolved_op_index = match ctx.resolve_op_index(effect_id.index, op_index) {
+        Option.Some(idx) => idx,
+        Option.None => {
+            let mut err_msg = common.make_string("effect op lookup failed: no positional index registered for effect_def_id ");
+            err_msg.push_str(codegen_types.format_u64(effect_id.index as u64).as_str());
+            err_msg.push_str(" op_name_sym ");
+            err_msg.push_str(codegen_types.format_u64(op_index as u64).as_str());
+            ctx.codegen_error(codegen_ctx.CodegenErrorKind.EffectOpLookupFailed, err_msg);
+            0
+        }
+    };
     let op_index_val = codegen_types.format_u64(resolved_op_index as u64);
     let dest = codegen_place.emit_place_data_ptr(ctx, destination);
 

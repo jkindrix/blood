@@ -2483,13 +2483,11 @@ impl CodegenCtx {
     }
 
     /// Looks up the positional op_index for an (effect_def_id, op_name_symbol) pair.
-    /// Returns 0 as fallback if not found.
-    pub fn resolve_op_index(self: &CodegenCtx, effect_def_id: u32, op_name_sym: u32) -> u32 {
+    /// Returns None if the pair was never registered. Index 0 is a valid result
+    /// (the effect's first op), so a miss must not be encoded as 0.
+    pub fn resolve_op_index(self: &CodegenCtx, effect_def_id: u32, op_name_sym: u32) -> Option<u32> {
         let key = ((effect_def_id as u64) << 32) | (op_name_sym as u64);
-        match self.op_def_index_hash.get(key) {
-            Option.Some(idx) => idx,
-            Option.None => 0,
-        }
+        self.op_def_index_hash.get(key)
     }
 
     /// Clears all local names, types, and signedness (for reuse between functions).
