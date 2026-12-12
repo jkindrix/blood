@@ -2518,7 +2518,10 @@ impl CodegenCtx {
 
     // ======== Error Reporting ========
 
-    /// Records a codegen error with the current function and span context.
+    /// Records a codegen error with the current function and span context and
+    /// marks the build as failed. Every call site has already emitted a
+    /// placeholder (fallback name, index 0, substitute instruction), so the IR
+    /// may link and run with wrong behavior: no codegen error is a warning.
     /// Deactivates temp region so error data persists across function resets.
     pub fn codegen_error(self: &mut CodegenCtx, kind: CodegenErrorKind, message: String) {
         let had_temp_err = self.fn_temp_region != 0;
@@ -2538,10 +2541,12 @@ impl CodegenCtx {
             span: span,
             notes: Vec.new(),
         });
+        self.has_fatal_codegen_error = true;
         if had_temp_err { region_activate(self.fn_temp_region); }
     }
 
-    /// Records a codegen error with the current context and an attached note.
+    /// Records a codegen error with the current context and an attached note,
+    /// and marks the build as failed (see `codegen_error`).
     /// Deactivates temp region so error data persists across function resets.
     pub fn codegen_error_with_note(self: &mut CodegenCtx, kind: CodegenErrorKind, message: String, note: String) {
         let had_temp_err2 = self.fn_temp_region != 0;
@@ -2563,17 +2568,8 @@ impl CodegenCtx {
             span: span,
             notes: notes,
         });
-        if had_temp_err2 { region_activate(self.fn_temp_region); }
-    }
-
-    /// Like `codegen_error_with_note`, but also sets the fatal flag so the
-    /// next `generate_module` returns a failed `CodegenResult`. Use for
-    /// silent-miscompile guards: cases where falling through emits IR that
-    /// links and runs but produces wrong answers, where degrading to a
-    /// warning is unsafe.
-    pub fn codegen_error_with_note_fatal(self: &mut CodegenCtx, kind: CodegenErrorKind, message: String, note: String) {
-        self.codegen_error_with_note(kind, message, note);
         self.has_fatal_codegen_error = true;
+        if had_temp_err2 { region_activate(self.fn_temp_region); }
     }
 
     /// Returns true if any codegen errors have been recorded.

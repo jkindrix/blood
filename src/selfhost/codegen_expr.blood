@@ -3632,7 +3632,7 @@ pub fn emit_binop_typed(
             msg.push_str(llvm_ty);
             msg.push_str("` is not supported (the default codegen path would silently compare only the first field)");
             let note = common.make_string("Built-in eq-family types (str / String / &String / & &String / &[T] / Vec<T> / &Vec<T>) are routed through @str_eq upstream; reaching this point for one of those is a compiler bug. User Adts with `impl PartialEq` (manual or `#[derive(PartialEq)]`) dispatch through the operator since S106. Tuples and arrays dispatch in value, single-ref, and double-ref shapes since S107/S108/S110, with primitive or nested Tuple/Array elements. Builtin Option<T> / Result<T,E> dispatch in value, single-ref, and double-ref shapes since S109/S110, with primitive or nested Option/Result/Tuple/Array payloads. Remaining gaps: tuple/array of aggregate elements (str/String/Vec/&UserAdt), Option/Result with aggregate payloads (Option<String>, Option<Vec>, Result<String,_>), closure ==, HashMap ==, three-or-more-layer refs (`& & &T`), & &Vec<T>, and fat-refs of user Adts (`&UserStruct == &UserStruct` requires a blanket `impl<T: PartialEq> PartialEq for &T` not yet in stdlib).");
-            ctx.codegen_error_with_note_fatal(
+            ctx.codegen_error_with_note(
                 codegen_ctx.CodegenErrorKind.UnsupportedOperation,
                 msg,
                 note,
@@ -3719,10 +3719,20 @@ pub fn emit_binop_typed(
                 ctx.emit_binop_cg(&result, "fadd", llvm_ty, l, "0.0");
             }
             &mir_types.MirBinOp.Shl => {
+                ctx.codegen_error_with_note(
+                    codegen_ctx.CodegenErrorKind.UnsupportedOperation,
+                    common.make_string("shift left on float type"),
+                    common.make_string("shift operations require integer operands; cast to integer first"),
+                );
                 ctx.write("    ; ERROR: shift left on float\n");
                 ctx.emit_binop_cg(&result, "fadd", llvm_ty, l, "0.0");
             }
             &mir_types.MirBinOp.Shr => {
+                ctx.codegen_error_with_note(
+                    codegen_ctx.CodegenErrorKind.UnsupportedOperation,
+                    common.make_string("shift right on float type"),
+                    common.make_string("shift operations require integer operands; cast to integer first"),
+                );
                 ctx.write("    ; ERROR: shift right on float\n");
                 ctx.emit_binop_cg(&result, "fadd", llvm_ty, l, "0.0");
             }

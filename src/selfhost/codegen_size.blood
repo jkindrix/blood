@@ -1216,7 +1216,7 @@ pub fn reject_wide_continuation_value(ctx: &mut codegen_ctx.CodegenCtx, llvm_ty:
     msg.push_str(llvm_ty);
     msg.push_str("`), but values wider than 8 bytes cannot yet cross `perform`/`resume` or a handler's `return` clause");
     let note = common.make_string("Effect operations and handler return clauses currently pass values through a single i64. Wider values were truncated, corrupting memory (issue #6). Until wide values are supported, keep these values to at most 8 bytes and pass larger results through a `&mut` parameter.");
-    ctx.codegen_error_with_note_fatal(
+    ctx.codegen_error_with_note(
         codegen_ctx.CodegenErrorKind.UnsupportedOperation,
         msg,
         note,

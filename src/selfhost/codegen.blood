@@ -82,7 +82,8 @@ impl CodegenResult {
         }
     }
 
-    /// Creates a successful result that carries non-fatal errors/warnings from codegen.
+    /// Creates a successful result that carries warnings from codegen. Every
+    /// codegen error is fatal, so `errors` is empty whenever this is used.
     pub fn ok_with_diagnostics(
         llvm_ir: String,
         errors: Vec<codegen_ctx.CodegenError>,

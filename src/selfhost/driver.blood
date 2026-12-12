@@ -495,17 +495,12 @@ impl Compiler {
             return CompileResult.err(errors);
         }
 
-        // Propagate codegen warnings and non-fatal errors
+        // Propagate parse and codegen warnings. Every codegen error is fatal,
+        // so a successful codegen result carries none.
         let mut result = CompileResult.ok(codegen_result.llvm_ir);
         // Add parse warnings
         for pwi in 0usize..parse_warnings.len() {
             result.warnings.push(parse_warnings[pwi]);
-        }
-        if codegen_result.errors.len() > 0 {
-            let codegen_warns = convert_codegen_errors_to_warnings(&codegen_result.errors);
-            for cwi in 0usize..codegen_warns.len() {
-                result.warnings.push(codegen_warns[cwi]);
-            }
         }
         for wi in 0usize..codegen_result.warnings.len() {
             result.warnings.push(error.CompileWarning.new(
@@ -977,54 +972,6 @@ fn convert_codegen_errors(codegen_errors: &Vec<codegen.codegen_ctx.CodegenError>
         }
     }
     errors
-}
-
-/// Converts codegen errors to compile warnings (for non-fatal errors that didn't prevent codegen).
-fn convert_codegen_errors_to_warnings(codegen_errors: &Vec<codegen.codegen_ctx.CodegenError>) -> Vec<error.CompileWarning> {
-    let mut warnings = Vec.new();
-    for i in 0usize..codegen_errors.len() {
-        let ce = &codegen_errors[i];
-        let code_str = codegen.codegen_ctx.error_kind_code(&ce.kind);
-        let mut message = common.make_string(codegen.codegen_ctx.error_kind_label(&ce.kind));
-        message.push_str(": ");
-        message.push_str(ce.message.as_str());
-        match &ce.fn_name {
-            &Option.Some(ref name) => {
-                message.push_str(" (in function ");
-                message.push_str(name.as_str());
-                message.push(')');
-            }
-            &Option.None => {}
-        }
-        // Append contextual notes
-        for ni in 0usize..ce.notes.len() {
-            message.push_str("\n  note: ");
-            message.push_str(ce.notes[ni].message.as_str());
-        }
-        // Use code-aware constructor when span is available
-        match &ce.span {
-            &Option.Some(ref span) => {
-                warnings.push(error.CompileWarning.with_code(
-                    error.CompilePhase.Codegen,
-                    message,
-                    *span,
-                    common.make_string(code_str),
-                ));
-            }
-            &Option.None => {
-                // No span — embed code in message as fallback
-                let mut coded_message = common.make_string("[");
-                coded_message.push_str(code_str);
-                coded_message.push_str("] ");
-                coded_message.push_str(message.as_str());
-                warnings.push(error.CompileWarning.new(
-                    error.CompilePhase.Codegen,
-                    coded_message,
-                ));
-            }
-        }
-    }
-    warnings
 }
 
 /// Converts a TypeErrorKind to a human-readable message.
