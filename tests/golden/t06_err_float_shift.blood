@@ -1,0 +1,10 @@
+// COMPILE_FAIL: shift on an f32 operand
+// EXPECT: operator '<<' cannot be applied to a floating-point type
+//
+// Used to compile with no diagnostic at all and silently compute `a + 0.0`.
+fn main() -> i32 {
+    let a: f32 = 3.0;
+    let c = a << 1.0;
+    if c > 0.0 { println_int(1); }
+    0
+}

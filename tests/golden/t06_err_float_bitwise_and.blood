@@ -1,0 +1,11 @@
+// COMPILE_FAIL: bitwise AND on f64 operands
+// EXPECT: operator '&' cannot be applied to a floating-point type
+//
+// Used to compile and silently compute `a + 0.0`.
+fn main() -> i32 {
+    let a: f64 = 1.5;
+    let b: f64 = 2.5;
+    let c = a & b;
+    if c > 0.0 { println_int(1); }
+    0
+}

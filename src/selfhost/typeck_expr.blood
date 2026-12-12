@@ -710,6 +710,42 @@ fn is_bool_type_id(ty: type_intern.TyId) -> bool {
     ty.index == type_intern.CommonTypes.bool_ty().index
 }
 
+/// Checks if a resolved TyId is f32, f64, or a still-unresolved variable
+/// created for an unsuffixed float literal (which defaults to f64).
+fn is_float_type_id(checker: &typeck.TypeChecker, ty: type_intern.TyId) -> bool {
+    if ty.index == type_intern.CommonTypes.f32_ty().index || ty.index == type_intern.CommonTypes.f64_ty().index {
+        return true;
+    }
+    // Unification may leave a variable that did not itself come from a float
+    // literal as the representative, so compare each float literal's resolved
+    // representative (the same test numeric defaulting uses).
+    match type_intern.type_interner().get(ty) {
+        &type_intern.InternedTypeKind.Infer(_) => {
+            for i in 0usize..checker.float_infer_ids.len() {
+                let lit_var = type_intern.type_interner().mk_infer(hir_def.TyVarId.new(checker.float_infer_ids[i]));
+                if checker.resolve(lit_var).index == ty.index {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the operand type of a bitwise or shift operator and rejects floats,
+/// which have no bitwise representation in Blood. Returns the resolved type.
+fn reject_float_bitwise_operand(checker: &mut typeck.TypeChecker, left_ty: type_intern.TyId, op: &str, span: common.Span) -> type_intern.TyId {
+    let resolved = checker.resolve(left_ty);
+    if is_float_type_id(checker, resolved) {
+        let mut note = common.make_string("operator '");
+        note.push_str(op);
+        note.push_str("' cannot be applied to a floating-point type; convert to an integer first");
+        checker.error_with_note(typeck.TypeErrorKind.InvalidBinaryOp, span, note);
+    }
+    resolved
+}
+
 /// Checks if a type is bool (legacy hir_ty version).
 fn is_bool_type(ty: &hir_ty.Type) -> bool {
     match &ty.kind {
@@ -1160,12 +1196,12 @@ fn infer_binary(
             }
             resolved
         }
-        // Bitwise operators return the operand type
-        common.BinOp.BitAnd => checker.resolve(left_ty),
-        common.BinOp.BitOr => checker.resolve(left_ty),
-        common.BinOp.BitXor => checker.resolve(left_ty),
-        common.BinOp.Shl => checker.resolve(left_ty),
-        common.BinOp.Shr => checker.resolve(left_ty),
+        // Bitwise and shift operators return the operand type (must not be float)
+        common.BinOp.BitAnd => reject_float_bitwise_operand(checker, left_ty, "&", span),
+        common.BinOp.BitOr => reject_float_bitwise_operand(checker, left_ty, "|", span),
+        common.BinOp.BitXor => reject_float_bitwise_operand(checker, left_ty, "^", span),
+        common.BinOp.Shl => reject_float_bitwise_operand(checker, left_ty, "<<", span),
+        common.BinOp.Shr => reject_float_bitwise_operand(checker, left_ty, ">>", span),
         // Pipe operator: left |> right where right is a function
         common.BinOp.Pipe => {
             // Resolve right type to get function signature (use ty_id_to_type for matching)
