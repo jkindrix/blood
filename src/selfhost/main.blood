@@ -343,6 +343,20 @@ fn run_check(args: &Args) -> i32 {
             let result = driver.check_file(path.as_str(), stdlib_path);
             let check_elapsed = blood_clock_millis() - check_start;
             eprint_str(" done\n");
+            if result.warnings.len() > 0 {
+                let warn_read = source.read_file(path.as_str());
+                let warn_content = match &warn_read.content {
+                    &Option.Some(ref c) => c.as_str(),
+                    &Option.None => "",
+                };
+                let warning_reporter = reporter.ErrorReporter.new(warn_content, path.as_str());
+                for wi in 0usize..result.warnings.len() {
+                    let formatted = warning_reporter.format_warning(&result.warnings[wi]);
+                    eprint_str(formatted.as_str());
+                    eprint_str("\n");
+                }
+                common.eprint_wrap_usize("warning: ", result.warnings.len(), " type error(s) in imported modules reported as warnings (issue #4); these will become errors\n");
+            }
 
             let exit_code = if result.success {
                 main_helpers.print_success("Check passed");

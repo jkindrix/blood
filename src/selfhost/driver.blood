@@ -141,6 +141,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
 
@@ -155,6 +156,7 @@ impl Compiler {
                 return CheckResult {
                     success: false,
                     errors: errors,
+                    warnings: Vec.new(),
                 };
             }
         };
@@ -166,17 +168,20 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
 
         // Type check
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
+        let module_warnings = convert_type_errors(&typeck_result.module_warnings, &lower_result.module_names);
         if !typeck_result.success {
             let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: module_warnings,
             };
         }
 
@@ -184,6 +189,7 @@ impl Compiler {
         CheckResult {
             success: true,
             errors: Vec.new(),
+            warnings: module_warnings,
         }
     }
 
@@ -235,6 +241,7 @@ impl Compiler {
             let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CompileResult.err(errors);
         }
+        let module_warnings = convert_type_errors(&typeck_result.module_warnings, &lower_result.module_names);
 
         // Phase 4a: Pre-analysis — identify const-generic functions
         let mut const_generic_fn_set: Vec<u32> = Vec.new();
@@ -495,9 +502,36 @@ impl Compiler {
             return CompileResult.err(errors);
         }
 
-        // Propagate parse and codegen warnings. Every codegen error is fatal,
-        // so a successful codegen result carries none.
+        // Propagate parse, module type-check and codegen warnings. Every codegen
+        // error is fatal, so a successful codegen result carries none.
         let mut result = CompileResult.ok(codegen_result.llvm_ir);
+        for mwi in 0usize..module_warnings.len() {
+            let mw = &module_warnings[mwi];
+            let mut message = mw.message.clone();
+            match &mw.file {
+                &Option.Some(ref f) => {
+                    message.push_str(" (in ");
+                    message.push_str(f.as_str());
+                    message.push(')');
+                }
+                &Option.None => {}
+            }
+            match &mw.code {
+                &Option.Some(ref code) => {
+                    match &mw.span {
+                        &Option.Some(ref span) => {
+                            result.warnings.push(error.CompileWarning.with_code(error.CompilePhase.TypeCheck, message, *span, code.clone()));
+                        }
+                        &Option.None => {
+                            result.warnings.push(error.CompileWarning.new(error.CompilePhase.TypeCheck, message));
+                        }
+                    }
+                }
+                &Option.None => {
+                    result.warnings.push(error.CompileWarning.new(error.CompilePhase.TypeCheck, message));
+                }
+            }
+        }
         // Add parse warnings
         for pwi in 0usize..parse_warnings.len() {
             result.warnings.push(parse_warnings[pwi]);
@@ -520,6 +554,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
 
@@ -534,6 +569,7 @@ impl Compiler {
                 return CheckResult {
                     success: false,
                     errors: errors,
+                    warnings: Vec.new(),
                 };
             }
         };
@@ -545,17 +581,20 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
 
         // Type check
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
+        let module_warnings = convert_type_errors(&typeck_result.module_warnings, &lower_result.module_names);
         if !typeck_result.success {
             let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: module_warnings,
             };
         }
 
@@ -570,6 +609,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: module_warnings,
             };
         }
 
@@ -661,6 +701,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: safety_errors,
+                warnings: module_warnings,
             };
         }
 
@@ -668,6 +709,7 @@ impl Compiler {
         CheckResult {
             success: true,
             errors: Vec.new(),
+            warnings: module_warnings,
         }
     }
 
@@ -696,6 +738,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
 
@@ -710,6 +753,7 @@ impl Compiler {
                 return CheckResult {
                     success: false,
                     errors: errors,
+                    warnings: Vec.new(),
                 };
             }
         };
@@ -728,12 +772,14 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
 
         // Type check
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
+        let module_warnings = convert_type_errors(&typeck_result.module_warnings, &lower_result.module_names);
 
         if trace {
             let used3 = region_used(region_id);
@@ -746,6 +792,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: module_warnings,
             };
         }
 
@@ -760,6 +807,7 @@ impl Compiler {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: module_warnings,
             };
         }
 
@@ -767,6 +815,7 @@ impl Compiler {
         CheckResult {
             success: true,
             errors: Vec.new(),
+            warnings: module_warnings,
         }
     }
 
@@ -796,6 +845,8 @@ pub struct ParseOnlyResult {
 pub struct CheckResult {
     pub success: bool,
     pub errors: Vec<error.CompileError>,
+    /// Type errors in imported modules, reported as warnings (issue #4).
+    pub warnings: Vec<error.CompileError>,
 }
 
 // ============================================================
@@ -1562,6 +1613,7 @@ pub fn check_file(path: &str, stdlib_path: Option<String>) -> CheckResult {
         return CheckResult {
             success: false,
             errors: errors,
+            warnings: Vec.new(),
         };
     }
 
@@ -1576,6 +1628,7 @@ pub fn check_file(path: &str, stdlib_path: Option<String>) -> CheckResult {
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
     };
@@ -1606,6 +1659,7 @@ pub fn check_file_traced(path: &str, stdlib_path: Option<String>, region_id: u64
         return CheckResult {
             success: false,
             errors: errors,
+            warnings: Vec.new(),
         };
     }
 
@@ -1620,6 +1674,7 @@ pub fn check_file_traced(path: &str, stdlib_path: Option<String>, region_id: u64
             return CheckResult {
                 success: false,
                 errors: errors,
+                warnings: Vec.new(),
             };
         }
     };
