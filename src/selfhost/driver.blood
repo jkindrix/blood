@@ -237,11 +237,13 @@ impl Compiler {
         // Phase 3: Type checking
         let no_skip: Vec<bool> = Vec.new();
         let typeck_result = typeck_driver.check_lower_result(&lower_result, &no_skip, source);
+        let module_warnings = convert_type_errors(&typeck_result.module_warnings, &lower_result.module_names);
         if !typeck_result.success {
             let errors = convert_type_errors(&typeck_result.errors, &lower_result.module_names);
-            return CompileResult.err(errors);
+            let mut failed = CompileResult.err(errors);
+            failed.warnings = module_warnings_as_compile_warnings(&module_warnings);
+            return failed;
         }
-        let module_warnings = convert_type_errors(&typeck_result.module_warnings, &lower_result.module_names);
 
         // Phase 4a: Pre-analysis — identify const-generic functions
         let mut const_generic_fn_set: Vec<u32> = Vec.new();
@@ -487,7 +489,9 @@ impl Compiler {
 
         // Halt before codegen if MIR lowering produced errors
         if mir_errors.len() > 0 {
-            return CompileResult.err(mir_errors);
+            let mut failed = CompileResult.err(mir_errors);
+            failed.warnings = module_warnings_as_compile_warnings(&module_warnings);
+            return failed;
         }
 
         // Insert safepoints at loop back-edges for cooperative preemption
@@ -499,39 +503,15 @@ impl Compiler {
         let codegen_result = codegen.generate_module_with_items("main", &mir_functions, &lower_result.items, &typeck_result.default_method_remaps, &lower_result.interner);
         if !codegen_result.success {
             let errors = convert_codegen_errors(&codegen_result.errors);
-            return CompileResult.err(errors);
+            let mut failed = CompileResult.err(errors);
+            failed.warnings = module_warnings_as_compile_warnings(&module_warnings);
+            return failed;
         }
 
         // Propagate parse, module type-check and codegen warnings. Every codegen
         // error is fatal, so a successful codegen result carries none.
         let mut result = CompileResult.ok(codegen_result.llvm_ir);
-        for mwi in 0usize..module_warnings.len() {
-            let mw = &module_warnings[mwi];
-            let mut message = mw.message.clone();
-            match &mw.file {
-                &Option.Some(ref f) => {
-                    message.push_str(" (in ");
-                    message.push_str(f.as_str());
-                    message.push(')');
-                }
-                &Option.None => {}
-            }
-            match &mw.code {
-                &Option.Some(ref code) => {
-                    match &mw.span {
-                        &Option.Some(ref span) => {
-                            result.warnings.push(error.CompileWarning.with_code(error.CompilePhase.TypeCheck, message, *span, code.clone()));
-                        }
-                        &Option.None => {
-                            result.warnings.push(error.CompileWarning.new(error.CompilePhase.TypeCheck, message));
-                        }
-                    }
-                }
-                &Option.None => {
-                    result.warnings.push(error.CompileWarning.new(error.CompilePhase.TypeCheck, message));
-                }
-            }
-        }
+        result.warnings = module_warnings_as_compile_warnings(&module_warnings);
         // Add parse warnings
         for pwi in 0usize..parse_warnings.len() {
             result.warnings.push(parse_warnings[pwi]);
@@ -939,6 +919,40 @@ fn has_error_diagnostics(diagnostics: &Vec<hir.Diagnostic>) -> bool {
 }
 
 /// Converts type errors to compile errors.
+/// Converts imported-module type errors (issue #4) to compile warnings,
+/// naming the module file in the message since CompileWarning has no file.
+fn module_warnings_as_compile_warnings(module_warnings: &Vec<error.CompileError>) -> Vec<error.CompileWarning> {
+    let mut warnings: Vec<error.CompileWarning> = Vec.new();
+    for mwi in 0usize..module_warnings.len() {
+        let mw = &module_warnings[mwi];
+        let mut message = mw.message.clone();
+        match &mw.file {
+            &Option.Some(ref f) => {
+                message.push_str(" (in ");
+                message.push_str(f.as_str());
+                message.push(')');
+            }
+            &Option.None => {}
+        }
+        match &mw.code {
+            &Option.Some(ref code) => {
+                match &mw.span {
+                    &Option.Some(ref span) => {
+                        warnings.push(error.CompileWarning.with_code(error.CompilePhase.TypeCheck, message, *span, code.clone()));
+                    }
+                    &Option.None => {
+                        warnings.push(error.CompileWarning.new(error.CompilePhase.TypeCheck, message));
+                    }
+                }
+            }
+            &Option.None => {
+                warnings.push(error.CompileWarning.new(error.CompilePhase.TypeCheck, message));
+            }
+        }
+    }
+    warnings
+}
+
 pub fn convert_type_errors(type_errors: &Vec<typeck.TypeError>, module_names: &Vec<String>) -> Vec<error.CompileError> {
     let mut errors = Vec.new();
     for i in 0usize..type_errors.len() {
