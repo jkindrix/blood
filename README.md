@@ -2,74 +2,69 @@
 
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
 
-**A systems programming language for environments where failure is not an option.**
+**A research compiler exploring how five language ideas combine in one systems language.**
 
-Blood synthesizes five cutting-edge programming language innovations:
+Blood is a one-person research project, built with AI assistance. It asks what happens when
+you put these ideas in the same language:
 
-- **Content-Addressed Code** (Unison) — Code identity via BLAKE3-256 hashes
-- **Generational Memory Safety** (Vale) — Fat pointer refs with generation tracking, no GC
-- **Hybrid Ownership Model** (Hylo + Rust + Vale) — Mutable value semantics with escape-analyzed allocation, no borrow checker
-- **Algebraic Effects** (Koka) — All side effects typed and composable
-- **Multiple Dispatch** (Julia) — Type-stable open extensibility
+- **Algebraic effects** (from Koka) — side effects declared in function signatures and handled by user code
+- **Generational references** (from Vale) — references that detect use of freed memory at runtime, without a garbage collector or borrow checker
+- **Linear and affine types** — values that must be used exactly once, or at most once
+- **Multiple dispatch** (from Julia) — choosing an implementation by the types of all arguments
+- **Content-addressed code** (from Unison) — identifying definitions by a hash of their contents
+
+Some of these are implemented, some partly, and some not yet. The table below says which, and
+[KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) has the details. If a claim on this page turns
+out to be wrong, please [open an issue](https://github.com/jkindrix/blood/issues).
+
+> There are other, unrelated programming languages named Blood. This repository is
+> `jkindrix/blood`.
 
 ## Status
 
-> **Pre-release — research compiler.** No version tag yet. See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for the honest status of each component.
->
-> The safety-critical framing below describes what Blood is **designed for**, not what it
-> is certified or ready for. No qualification, no toolchain assessment, no DO-178C
-> artifacts exist. Treat it as a design target.
+> **Pre-release research compiler.** No version tag yet. Not suitable for production use.
 
-**Verify rather than trust this page:** `./tools/health.sh` measures the repository and
-fails if a claim here has drifted from reality. The numbers above were wrong for months
-before that check existed.
-
-The self-hosted compiler passes **736/736 golden tests**, and 28 of the 30 real programs in [`corpus/`](corpus/) compile. It compiles itself through a three-generation byte-identical bootstrap, and the resulting binary has no Rust runtime dependency — the seed is self-sufficient and requires only LLVM 18 on the host.
+The compiler is written in Blood and compiles itself: three successive generations produce
+byte-identical binaries, with no Rust runtime dependency (only LLVM 18 on the host). It passes
+**736/736 golden tests**, and 28 of the 30 real programs in [`corpus/`](corpus/) compile.
+`./tools/health.sh` checks these numbers against the repository, so they can't silently drift.
 
 | Component | Status | Details |
 |-----------|--------|---------|
-| Lexer & Parser | ✅ Working | 90% of normative grammar claims verified in code |
-| Type Inference | ✅ Working | Algorithm W, bidirectional, 100% of normative claims verified |
-| Type Checking | ✅ Working | Linearity, effects, exhaustiveness, generic impls |
-| Code Generation | ⚠️ Mostly working | LLVM IR emission. Known gap: aggregate escape analysis disabled |
-| Effects System | ✅ Working | Deep/shallow handlers, perform/resume, snapshots, per-op resume |
-| Memory Model | ⚠️ Mostly working | Generational refs for heap/region. `&str` stale detection disabled pending snapshot liveness analysis (GAP-1) |
-| Runtime | ✅ Working | 197KB Blood-native runtime (no Rust). Memory, effects, VFT |
-| Multiple Dispatch | ⚠️ Partial | Compile-time dispatch works. Runtime dispatch (fingerprint-based) is deferred |
-| Fibers / Concurrency | ❌ Not integrated | pthread-based spawn; no M:N scheduler, no mutex/channel primitives wired |
-| Safety Checks | ✅ Default | Definite init, linearity, bounds, dangling ref rejection all enabled |
-| Content Addressing | 🔶 Partial | BLAKE3 hashing, codebase storage. Hashes are stable only for definitions with no references — anything that calls another function re-hashes when unrelated code changes ([GAP-11](docs/KNOWN_LIMITATIONS.md)). VFT dispatch wiring not hooked up |
-| Formal Proofs | ✅ Complete (for what they cover) | 22 theory files, 214 `Qed.`, **0 `Admitted.`, 0 `Axiom`**. Covers a core calculus formalization — there is no mechanized link to the compiler artifact |
+| Self-hosting | ✅ Working | 103K lines of Blood compile themselves; three-generation byte-identical bootstrap |
+| Lexer & Parser | ✅ Working | Grammar in [GRAMMAR.md](docs/spec/GRAMMAR.md). The compilers still use `::` in a few places the grammar has replaced with `.` |
+| Type Checking | ✅ Working | Inference, generics, exhaustiveness. Type errors inside *imported* modules are currently reported as warnings ([GAP-16](docs/KNOWN_LIMITATIONS.md)) |
+| Linear & Affine Types | ✅ Working | Unused or reused linear values are compile errors |
+| Effects | ⚠️ Partial | Effects in signatures are checked; deep and shallow handlers, `perform`/`resume`. Built on `setjmp`/`longjmp`, not captured continuations: no multi-shot or deferred `resume`, so no generators or async. Values wider than 8 bytes can't cross `resume` ([GAP-15](docs/KNOWN_LIMITATIONS.md)). Built-in I/O such as `println` is **not** tracked as an effect |
+| Memory Safety | ⚠️ Partial | Stale references into freed regions and heap allocations are caught at runtime. Stack and FFI pointers are not tracked, by design. Returning a reference to a local is rejected, but currently during code generation rather than type checking |
+| Multiple Dispatch | 🔶 Partial | Methods in an `impl` can be overloaded by argument type, resolved at compile time. Free functions can't yet share a name, and runtime dispatch is not implemented |
+| Content Addressing | 🔶 Partial | BLAKE3 hashing, a local codebase store, and `use hash("…")` imports work. Hashes are stable only for definitions that reference nothing else ([GAP-11](docs/KNOWN_LIMITATIONS.md)) |
+| Concurrency | ❌ Not integrated | Thread spawn/join only; no scheduler, mutexes or channels |
+| Code Generation | ✅ Working | LLVM 18 IR, per-instruction debug info |
+| Runtime | ✅ Working | Blood-native runtime (no Rust): memory, effects, generation tracking |
+| Formal Proofs | ✅ Complete for what they cover | 22 Coq files, 234 completed proofs, 0 `Admitted`, 0 `Axiom`. They cover a core calculus, not the compiler itself |
 
-**Legend**: ✅ Working | ⚠️ Mostly working with known gaps | 🔶 Partial | ❌ Not integrated
-
-**Spec coverage:** 7 of 16 spec files fully implemented and tested, 3 partially implemented (Concurrency, Diagnostics, Stdlib), 1 untested (WCET/Real-time). See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for the full breakdown and known soundness gaps.
+**Legend**: ✅ Working | ⚠️ Works with significant gaps | 🔶 Partial | ❌ Not integrated
 
 [Tutorial](docs/TUTORIAL.md) | [Specification](docs/spec/SPECIFICATION.md) | [Known Limitations](docs/KNOWN_LIMITATIONS.md) | [Contributing](CONTRIBUTING.md)
 
 ## The Name
 
-In engineering, regulations "written in blood" are those born from catastrophic failures — rules that exist because someone died or systems failed in ways that can never be allowed again.
+In engineering, regulations "written in blood" are rules that exist because something failed
+catastrophically. The long-term aim was a language for software where failure is costly. That
+is a design direction, not a claim: nothing here is certified, qualified, or ready for
+safety-critical use.
 
-Blood is for avionics, medical devices, financial infrastructure, autonomous vehicles, nuclear control systems. Systems where failure is not an option.
+## Design Goals
 
-## Why Blood for Safety-Critical Systems?
+These describe what the specification aims for. The status table above says how far the
+compiler has got.
 
-If you're an avionics, medical, or financial engineer evaluating alternatives to C and Rust:
-
-- **Algebraic effects** — every function's I/O, state mutations, and failure modes appear in its type signature. Auditors can mechanically verify which subsystems touch hardware or network — no grep, no manual review.
-- **Content-addressed code** — builds are reproducible by construction. The same source hash always produces the same binary, satisfying DO-178C and IEC 62443 traceability requirements without a separate build-provenance toolchain.
-- **No borrow checker** — domain experts write correct systems code without a PL PhD. Generational references enforce memory safety at runtime with deterministic, bounded overhead.
-- **Generational memory safety** — no GC pauses, no use-after-free, no dangling pointers. Safety without the Rust learning curve or lifetime annotation burden.
-- **Multiple dispatch** — extend a safety-critical codebase by adding implementations, not by modifying certified modules. Open/closed principle enforced at the language level.
-
-## Design Principles
-
-1. **No Hidden Costs** — Every abstraction has predictable, visible cost
-2. **Failure is Data** — All errors tracked in the type system via effects
-3. **Zero-Cost When Provable** — Compile-time proofs eliminate runtime checks
-4. **Effects are Universal** — IO, state, exceptions, async — one unified mechanism
-5. **Interop is First-Class** — C FFI designed from day one
+1. **No hidden costs** — every abstraction has a predictable, visible cost
+2. **Failure is data** — errors are tracked in the type system through effects
+3. **Zero cost when provable** — compile-time proofs remove runtime checks
+4. **Effects are universal** — I/O, state, exceptions and async share one mechanism (not yet: see Effects above)
+5. **Interop is first-class** — a C FFI designed from the start
 
 ## Repository Structure
 
@@ -81,20 +76,16 @@ blood/
 │   ├── core/               # Core types (Option, String, Box, etc.)
 │   ├── collections/        # Vec, HashMap, LinkedList, etc.
 │   ├── effects/            # Effect system primitives
-│   ├── sync/               # Concurrency primitives
 │   └── ...
 ├── src/
 │   ├── bootstrap/          # Rust bootstrap compiler (Rust)
 │   │   ├── bloodc/src/     # Compiler source (Rust)
 │   │   └── Cargo.toml      # Workspace manifest
 │   └── selfhost/           # Self-hosted compiler (written in Blood)
+├── corpus/                 # 30 real programs, compiled on every push
 ├── docs/                   # Language specification & documentation
-│   ├── spec/               # Core language specifications
-│   ├── design/             # Design evaluations and decisions
-│   ├── planning/           # Roadmaps, status, decisions
-│   ├── internal/           # Compiler internals
-│   └── ...
 ├── examples/               # Blood language examples
+├── proofs/                 # Coq formalization of a core calculus
 └── tools/                  # Development & debugging tools
 ```
 
@@ -102,25 +93,36 @@ See [`src/bootstrap/README.md`](src/bootstrap/README.md) for Rust-compiler-speci
 
 ## Quick Example
 
+This compiles and prints `3`. Deleting `/ {Counter}` from `three_ticks` makes it a compile error,
+because the function performs an effect it doesn't declare.
+
 ```blood
-effect Error<E> {
-    op raise(err: E) -> !
+effect Counter {
+    op tick() -> i32;
 }
 
-effect IO {
-    op read_file(path: Path) -> Bytes
-}
+// The handler owns the state; code that performs `tick` never sees it.
+deep handler Count for Counter {
+    let mut n: i32
 
-fn load_config(path: Path) -> Config / {IO, Error<ParseError>} {
-    let data = read_file(path)
-    parse_config(data)
-}
+    return(x) { x }
 
-fn main() / {IO, Error<AppError>} {
-    let config = with ParseErrorHandler handle {
-        load_config("config.toml")
+    op tick() {
+        n += 1;
+        resume(n)
     }
-    run_app(config)
+}
+
+fn three_ticks() -> i32 / {Counter} {
+    perform Counter.tick();
+    perform Counter.tick();
+    perform Counter.tick()
+}
+
+fn main() -> i32 {
+    let total: i32 = with Count { n: 0 } handle { three_ticks() };
+    println_int(total); // 3
+    0
 }
 ```
 
@@ -195,7 +197,7 @@ at your option.
 We welcome contributions! See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for the current state and [CONTRIBUTING.md](CONTRIBUTING.md) for areas that need help.
 
 - **Bug reports**: Open an issue with reproduction steps
-- **Feature requests**: Open a discussion first
+- **Feature requests**: Open an issue describing the use case
 - **Code contributions**: Fork, branch, and submit a PR
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
