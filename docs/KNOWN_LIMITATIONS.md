@@ -1,6 +1,6 @@
 # Blood — Known Limitations
 
-**Last updated:** 2026-04-23
+**Last updated:** 2026-12-12
 **Scope:** honest enumeration of gaps between the spec and the current compiler artifact. This document exists because the older `docs/planning/IMPLEMENTATION_STATUS.md` is retired (its body was January 2026 vintage and predates the self-hosted compiler and the 2026-04-10 deep audit); a comprehensive working audit lives at `.tmp/DEEP_AUDIT_2026-04-10.md` (not committed — it's a live session document).
 
 The goal of this file is to answer honestly: *if you write a Blood program today, what won't work?*
@@ -11,8 +11,8 @@ The goal of this file is to answer honestly: *if you write a Blood program today
 - **Golden tests:** 736 pass, 0 fail (`./tools/health.sh` verifies this count). Golden tests cover program-level correctness, not systematic spec conformance. Traceability matrix at `.tmp/SPEC_TRACEABILITY.md`.
 - **Spec coverage:** 7 of 16 spec files fully implemented and tested. 3 partially implemented (Concurrency, Diagnostics, Stdlib). 1 has no tests (WCET/Real-time). See `.tmp/SPEC_TRACEABILITY.md` for details.
 - **Rust bootstrap:** builds and runs simple programs. Used as an escape hatch; not the primary development target. Diverged from selfhost on type unification in April before being corrected.
-- **Formal proofs:** 273 Coq theorems/lemmas across 22 theory files, 219 proved (Qed/Defined), 14 admitted. Three-tier structure (core soundness → feature interaction → composition). The proofs cover a core calculus formalization, not the compiler artifact directly. See `proofs/PROOF_ROADMAP.md`.
-- **CI:** GitHub Actions at `.github/workflows/ci.yml` covering both bootstrap and selfhost (build, golden tests, gate). Fuzz testing at `fuzz.yml`.
+- **Formal proofs:** 22 Coq theory files, 234 completed proofs (`Qed`/`Defined`), 0 `Admitted`, 0 `Axiom` (counted 2026-12-12; an earlier "14 admitted" counted `Status: 0 Admitted.` comments). Three-tier structure (core soundness → feature interaction → composition). The proofs cover a core calculus formalization, not the compiler artifact directly. See `proofs/PROOF_ROADMAP.md`.
+- **CI:** `.github/workflows/health.yml` runs on every push and weekly (static parity checks, cold golden tests, corpus). `ci.yml` (bootstrap and selfhost gate) is manual-only. Fuzz testing at `fuzz.yml`.
 - **Ecosystem:** No package manager, formatter, or documentation generator. Stdlib has 81 .blood files across 26 directories.
 
 ## Known soundness gaps (compile-time or runtime correctness)
@@ -181,6 +181,52 @@ needs a design note). Two shift a `u64` by a `u32` (`hashmap.blood:442`,
 type, and the spec does not say whether they must. Three print garbled type names (`validate_mir.blood:457`, `mir_lower_expr.blood:3430`,
 `codegen.blood:278`), which may be false positives from Phase 2b scope handling. Once
 these are resolved, the warnings become errors.
+
+### GAP-17: Built-in I/O is not tracked as an effect
+
+The spec requires `/ {IO}` on code that prints (`SPECIFICATION.md` §C.1 "Hello World":
+`fn main() / {IO} { println(...) }`), and the README's design goal is that I/O, state and
+exceptions share one effect mechanism. The compiler does not enforce this for built-ins:
+
+```blood
+fn pure_looking(x: i32) -> i32 / pure {
+    println_int(999);   // accepted; should require {IO}
+    x + 1
+}
+```
+
+User-defined effects *are* enforced: performing one without declaring it is E0308
+("undeclared effect"). Open: give the I/O built-ins an `IO` effect. The compiler's own
+source prints from many functions, so this needs either annotations throughout or a rule
+for what `main` may do implicitly.
+
+### GAP-18: Free functions cannot be overloaded
+
+`DISPATCH.md` §2.2 ("Method Families") shows free-function overloading (`fn add(x: i32, y: i32)` next to
+`fn add(x: f64, y: f64)`). The compiler rejects the second definition with E0214
+("duplicate definition") during HIR lowering. Overloading by argument type works only for
+methods inside an `impl` (golden test `t05_dispatch_chain`), and is resolved at compile
+time. Runtime dispatch is not implemented (see "Runtime multiple dispatch" below).
+
+### GAP-19: `&v[i]` refers to a copy of the element
+
+```blood
+let r: &i32 = &v[0];
+v[0] = 50;
+println_int(*r);   // prints the old value, not 50
+```
+
+The reference does not alias the element, so it never sees later writes and is never
+invalidated when the Vec reallocates. It is not a use-after-free: the program reads a
+copy, not freed memory. Not yet decided: whether this is intended under mutable value
+semantics (in which case taking `&` of an element should probably be an error or
+documented as a copy) or a bug.
+
+### GAP-20: Returning a reference to a local is rejected late
+
+`fn bad() -> &i32 { let x: i32 = 5; &x }` is rejected with E0503, but during code
+generation and with the compiler aborting (exit 134, `panic: cannot return reference to
+local variable`), not as a type-check error with a source location.
 
 ## Design decisions (intentional behavior, not gaps)
 
