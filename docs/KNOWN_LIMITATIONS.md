@@ -165,6 +165,21 @@ with a scalar (golden test `t05_effect_resume_out_param`). Open: the real fix is
 calling-convention change (a result slot provided by the performer, or boxing), which
 needs a design note and a two-stage bootstrap.
 
+### GAP-16: Type errors in imported modules are warnings, not errors (issue #4)
+
+Bodies in imported modules are type-checked in Phase 2b of `typeck_driver.blood`. Until
+2026-12 every error found there except an arity mismatch was discarded, so a module could
+contain a type error, compile, and run with wrong behavior. They are now printed as
+warnings with the module's file and line, and the build continues.
+
+They are not errors yet because the compiler's own source has 30 of them: about 23 pass
+`&mut T` where `&T` is expected (rejected as E0201 in a single file; whether Blood should
+allow this coercion needs a design note), one assigns `usize` to `u32`
+(`parser.blood:148`), one is a non-exhaustive `match` (`typeck.blood:2333`), and three
+print garbled type names (`validate_mir.blood:457`, `mir_lower_expr.blood:3430`,
+`codegen.blood:278`), which may be false positives from Phase 2b scope handling. Once
+these are resolved, the warnings become errors.
+
 ## Design decisions (intentional behavior, not gaps)
 
 ### gen=0 for stack-tier references

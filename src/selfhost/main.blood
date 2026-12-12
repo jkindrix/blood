@@ -3862,6 +3862,21 @@ fn report_phase_errors(source: &str, path: &str, errors: &Vec<error.CompileError
     eprint_str(formatted.as_str());
 }
 
+/// Prints type errors found in imported module bodies as warnings (issue #4).
+fn report_module_warnings(source: &str, path: &str, typeck_result: &typeck_driver.TypeCheckResult, module_names: &Vec<String>) {
+    if typeck_result.module_warnings.len() == 0 {
+        return;
+    }
+    let warnings = driver.convert_type_errors(&typeck_result.module_warnings, module_names);
+    let warning_reporter = reporter.ErrorReporter.new(source, path);
+    for wi in 0usize..warnings.len() {
+        let formatted = warning_reporter.format_warning(&warnings[wi]);
+        eprint_str(formatted.as_str());
+        eprint_str("\n");
+    }
+    common.eprint_wrap_usize("warning: ", warnings.len(), " type error(s) in imported modules reported as warnings (issue #4); these will become errors\n");
+}
+
 /// Collect all static def_ids from the LowerResult items list. Used to
 /// filter name-registration and to emit static globals first (before any
 /// function that may reference them).
@@ -4222,6 +4237,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
     if !typeck_result.success {
         let type_errors = driver.convert_type_errors(&typeck_result.errors, &lower_result.module_names);
         report_phase_errors(expanded_source.as_str(), path, &type_errors);
+        report_module_warnings(expanded_source.as_str(), path, &typeck_result, &lower_result.module_names);
         region_deactivate();
         region_deactivate();
         region_destroy(typeck_region);
@@ -4229,6 +4245,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
         return false;
     }
     eprint_str(" done\n");
+    report_module_warnings(expanded_source.as_str(), path, &typeck_result, &lower_result.module_names);
 
     mem_profile_at(args, "After type checking", 0 as u64, hir_region, 0 as u64);
 

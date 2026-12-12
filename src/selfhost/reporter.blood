@@ -96,12 +96,22 @@ impl ErrorReporter {
 
     /// Formats a compile error as a string.
     pub fn format_error(self: &ErrorReporter, error: &error.CompileError) -> String {
-        // An error raised inside an imported module carries that module's
+        self.format_diagnostic(error, false)
+    }
+
+    /// Formats a diagnostic with the same source context as an error, but
+    /// headed `warning` (it does not stop the build).
+    pub fn format_warning(self: &ErrorReporter, error: &error.CompileError) -> String {
+        self.format_diagnostic(error, true)
+    }
+
+    fn format_diagnostic(self: &ErrorReporter, error: &error.CompileError, is_warning: bool) -> String {
+        // A diagnostic raised inside an imported module carries that module's
         // path; its span is an offset into that file, not into self.source.
         match &error.file {
             &Option.Some(ref path) => {
                 if path.as_str() != self.filename.as_str() {
-                    return format_error_in_file(error, path.as_str(), self.use_colors);
+                    return format_error_in_file(error, path.as_str(), self.use_colors, is_warning);
                 }
             }
             &Option.None => {}
@@ -109,8 +119,14 @@ impl ErrorReporter {
 
         let mut output = String.new();
 
-        // Error header
-        if self.use_colors {
+        // Header
+        if is_warning {
+            if self.use_colors {
+                output.push_str("\x1b[33mwarning\x1b[0m"); // Yellow "warning"
+            } else {
+                output.push_str("warning");
+            }
+        } else if self.use_colors {
             output.push_str("\x1b[31merror\x1b[0m"); // Red "error"
         } else {
             output.push_str("error");
@@ -334,7 +350,7 @@ pub fn format_errors_simple(errors: &Vec<error.CompileError>) -> String {
 
 /// Formats an error whose span belongs to `path` (an imported module) by
 /// re-reading that file, so the location and excerpt come from the right text.
-fn format_error_in_file(error: &error.CompileError, path: &str, use_colors: bool) -> String {
+fn format_error_in_file(error: &error.CompileError, path: &str, use_colors: bool, is_warning: bool) -> String {
     let read_result = source.read_file(path);
     let content = match &read_result.content {
         &Option.Some(ref c) => common.make_string(c.as_str()),
@@ -342,7 +358,7 @@ fn format_error_in_file(error: &error.CompileError, path: &str, use_colors: bool
     };
     let mut module_reporter = ErrorReporter.new(content.as_str(), path);
     module_reporter.use_colors = use_colors;
-    module_reporter.format_error(error)
+    module_reporter.format_diagnostic(error, is_warning)
 }
 
 /// Formats a check result.

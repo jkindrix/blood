@@ -454,6 +454,10 @@ pub struct TypeCheckResult {
     pub success: bool,
     /// Type errors encountered.
     pub errors: Vec<typeck.TypeError>,
+    /// Errors found in imported module bodies (Phase 2b) other than arity
+    /// mismatches. Reported as warnings, not errors, until the remaining
+    /// sites are fixed (issue #4).
+    pub module_warnings: Vec<typeck.TypeError>,
     /// The substitution table from type inference.
     /// Contains resolved type variables that must be applied during MIR lowering.
     pub subst_table: unify.SubstTable,
@@ -506,6 +510,7 @@ impl TypeCheckResult {
         TypeCheckResult {
             success: true,
             errors: Vec.new(),
+            module_warnings: Vec.new(),
             subst_table: subst_table,
             builtin_def_names: builtin_def_names,
             method_resolutions: method_resolutions,
@@ -529,6 +534,7 @@ impl TypeCheckResult {
         TypeCheckResult {
             success: false,
             errors: errors,
+            module_warnings: Vec.new(),
             subst_table: subst_table,
             builtin_def_names: Vec.new(),
             method_resolutions: method_resolutions,
@@ -636,6 +642,7 @@ pub fn clone_typeck_result_to_heap(src: &TypeCheckResult) -> TypeCheckResult {
     TypeCheckResult {
         success: src.success,
         errors: Vec.new(),
+        module_warnings: Vec.new(),
         subst_table: subst,
         builtin_def_names: builtins,
         method_resolutions: methods,
@@ -943,14 +950,16 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     // param count is authoritative, and an arg-count mismatch is a genuine
     // bug regardless of whether the surrounding scope is fully populated.
     //
-    // So we keep arity errors and drop everything else. This catches the
-    // bug class NEW-4 was tracking (silent wrong-arity calls that slipped
+    // So we keep arity errors as errors and report everything else as a
+    // warning (issue #4: these used to be dropped silently, which hid real
+    // type errors in imported modules). This catches the bug class NEW-4 was tracking (silent wrong-arity calls that slipped
     // through to codegen and emitted invalid LLVM IR, e.g. fd43ec7's
     // rt_blood_register_allocation(addr, size, 2) call to a 2-arg function)
     // without the scope expansion that would require fixing the error
     // reporter to handle multi-module spans and fixing Phase 2b's scope
     // handling for all other error classes.
     let mut stashed_arity: Vec<typeck_types.TypeError> = Vec.new();
+    let mut stashed_warnings: Vec<typeck_types.TypeError> = Vec.new();
     while checker.errors.len() > main_error_count {
         match checker.errors.pop() {
             Option.Some(err) => {
@@ -960,8 +969,18 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
                 };
                 if is_arity {
                     stashed_arity.push(err);
+                } else {
+                    stashed_warnings.push(err);
                 }
             }
+            Option.None => {}
+        }
+    }
+    // Popped in reverse; restore source order.
+    let mut module_warnings: Vec<typeck_types.TypeError> = Vec.new();
+    while stashed_warnings.len() > 0 {
+        match stashed_warnings.pop() {
+            Option.Some(err) => { module_warnings.push(err); }
             Option.None => {}
         }
     }
@@ -1026,11 +1045,13 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     }
 
     // Return result with substitution table for type resolution in MIR lowering
-    if checker.has_errors() {
+    let mut type_check_result = if checker.has_errors() {
         TypeCheckResult.failed(checker.errors, checker.subst_table, checker.method_resolutions, checker.field_resolutions)
     } else {
         TypeCheckResult.ok(checker.subst_table, checker.builtin_def_names, checker.method_resolutions, checker.field_resolutions, checker.default_method_remaps, checker.coercion_entries, checker.type_generic_calls, checker.chained_type_generic_calls, unresolved_pending, impl_method_table)
-    }
+    };
+    type_check_result.module_warnings = module_warnings;
+    type_check_result
 }
 
 /// Builds a flat table of impl methods for type-generic monomorphization.
