@@ -3170,6 +3170,30 @@ fn infer_assign_op(
     // For most operators, types should match
     checker.unify(val_ty, target_ty, span);
 
+    // Bitwise and shift compound assignments must not have a float target,
+    // matching the binary operators in infer_binary.
+    match assign_op {
+        common.BinOp.BitAnd => { reject_float_bitwise_operand(checker, target_ty, "&=", span); }
+        common.BinOp.BitOr => { reject_float_bitwise_operand(checker, target_ty, "|=", span); }
+        common.BinOp.BitXor => { reject_float_bitwise_operand(checker, target_ty, "^=", span); }
+        common.BinOp.Shl => { reject_float_bitwise_operand(checker, target_ty, "<<=", span); }
+        common.BinOp.Shr => { reject_float_bitwise_operand(checker, target_ty, ">>=", span); }
+        common.BinOp.Add => {}
+        common.BinOp.Sub => {}
+        common.BinOp.Mul => {}
+        common.BinOp.Div => {}
+        common.BinOp.Rem => {}
+        common.BinOp.Eq => {}
+        common.BinOp.Ne => {}
+        common.BinOp.Lt => {}
+        common.BinOp.Le => {}
+        common.BinOp.Gt => {}
+        common.BinOp.Ge => {}
+        common.BinOp.And => {}
+        common.BinOp.Or => {}
+        common.BinOp.Pipe => {}
+    }
+
     // Check that target is a valid lvalue (mutable check would require borrow checker)
     if !is_lvalue(target) {
         checker.error(typeck.TypeErrorKind.InvalidLValue, target.span);

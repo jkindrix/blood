@@ -1,0 +1,10 @@
+// COMPILE_FAIL: bitwise compound assignment on an f64 target
+// EXPECT: operator '&=' cannot be applied to a floating-point type
+//
+// Used to pass type checking and fail only in codegen, with no source location.
+fn main() -> i32 {
+    let mut a: f64 = 1.5;
+    a &= 2.0;
+    if a > 0.0 { println_int(1); }
+    0
+}
