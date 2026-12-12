@@ -26,8 +26,9 @@ out to be wrong, please [open an issue](https://github.com/jkindrix/blood/issues
 
 The compiler is written in Blood and compiles itself: three successive generations produce
 byte-identical binaries, with no Rust runtime dependency (only LLVM 18 on the host). It passes
-**736/736 golden tests**, and 28 of the 30 real programs in [`corpus/`](corpus/) compile.
-`./tools/health.sh` checks these numbers against the repository, so they can't silently drift.
+**736/736 golden tests**, and 27 of the 30 real programs in [`corpus/`](corpus/) compile (the
+three that don't are listed in [`corpus/known-failures.txt`](corpus/known-failures.txt)).
+`./tools/health.sh` checks the golden-test count above against the repository.
 
 | Component | Status | Details |
 |-----------|--------|---------|
@@ -36,7 +37,7 @@ byte-identical binaries, with no Rust runtime dependency (only LLVM 18 on the ho
 | Type Checking | ✅ Working | Inference, generics, exhaustiveness. Type errors inside *imported* modules are currently reported as warnings ([GAP-16](docs/KNOWN_LIMITATIONS.md)) |
 | Linear & Affine Types | ✅ Working | Unused or reused linear values are compile errors |
 | Effects | ⚠️ Partial | Effects in signatures are checked; deep and shallow handlers, `perform`/`resume`. Built on `setjmp`/`longjmp`, not captured continuations: no multi-shot or deferred `resume`, so no generators or async. Values wider than 8 bytes can't cross `resume` ([GAP-15](docs/KNOWN_LIMITATIONS.md)). Built-in I/O such as `println` is **not** tracked as an effect |
-| Memory Safety | ⚠️ Partial | Stale references into freed regions and heap allocations are caught at runtime. Stack and FFI pointers are not tracked, by design. Returning a reference to a local is rejected, but currently during code generation rather than type checking |
+| Memory Safety | ⚠️ Partial | Stale references into freed regions and heap allocations are caught at runtime. Stack and FFI pointers are not tracked, by design. Returning a reference to a local is rejected, but without a source location, and `build`/`run` abort instead of reporting it cleanly ([GAP-20](docs/KNOWN_LIMITATIONS.md)) |
 | Multiple Dispatch | 🔶 Partial | Methods in an `impl` can be overloaded by argument type, resolved at compile time. Free functions can't yet share a name, and runtime dispatch is not implemented |
 | Content Addressing | 🔶 Partial | BLAKE3 hashing, a local codebase store, and `use hash("…")` imports work. Hashes are stable only for definitions that reference nothing else ([GAP-11](docs/KNOWN_LIMITATIONS.md)) |
 | Concurrency | ❌ Not integrated | Thread spawn/join only; no scheduler, mutexes or channels |

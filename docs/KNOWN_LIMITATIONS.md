@@ -224,9 +224,10 @@ documented as a copy) or a bug.
 
 ### GAP-20: Returning a reference to a local is rejected late
 
-`fn bad() -> &i32 { let x: i32 = 5; &x }` is rejected with E0503, but during code
-generation and with the compiler aborting (exit 134, `panic: cannot return reference to
-local variable`), not as a type-check error with a source location.
+`fn bad() -> &i32 { let x: i32 = 5; &x }` is rejected, but never with a source location.
+`first_gen check` reports `error: cannot return reference to local variable` (phase:
+typecheck, exit 1). `first_gen build` and `run` report E0503 during code generation and
+then abort (exit 134, `panic: cannot return reference to local variable`).
 
 ## Design decisions (intentional behavior, not gaps)
 
