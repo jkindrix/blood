@@ -1,0 +1,28 @@
+// COMPILE_FAIL: handle-block result wider than 8 bytes through a return clause (issue #6)
+// EXPECT: not yet implemented: the value passed to this handler's `return` clause is 24 bytes
+//
+// The handled computation's result reaches the handler's `return` clause
+// through the same single-i64 channel as perform/resume, and the clause's
+// result comes back the same way. With a `String` result the compiler
+// emitted invalid IR (`trunc i64 ... to { ptr, i64, i64 }`) and llc failed.
+// Handlers without an explicit `return` clause get an identity clause, so
+// this applies to every handler.
+effect M { op get() -> i32; }
+
+deep handler H for M {
+    return(x) { x }
+    op get() { resume(7) }
+}
+
+fn body() -> String / {M} {
+    let n = perform M.get();
+    let mut s = String.from("value=");
+    if n == 7 { s.push_str("seven"); }
+    s
+}
+
+fn main() -> i32 {
+    let out = with H {} handle { body() };
+    println_str(out.as_str());
+    0
+}

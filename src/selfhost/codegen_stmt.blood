@@ -1318,6 +1318,9 @@ pub fn emit_statement(
         } => {
             // Call the return clause wrapper: handler{N}_return(i64 body_result, ptr state) -> i64
             let (result_val, result_ty) = codegen_expr.emit_operand_typed(ctx, body_result);
+            codegen_size.reject_wide_continuation_value(ctx, result_ty.as_str(), "the value passed to this handler's `return` clause");
+            let return_clause_dest_ty = ctx.get_local_type(destination.local);
+            codegen_size.reject_wide_continuation_value(ctx, return_clause_dest_ty.as_str(), "the result of this handler's `return` clause");
             // Use the state shadow alloca (set during PushHandler) instead of state_place.
             // Handler ops mutate through the shadow pointer, so it has the correct state.
             let state_ptr = match ctx.get_handler_state_shadow(handler_id.index) {

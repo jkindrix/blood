@@ -56,6 +56,8 @@ pub fn emit_terminator(
             emit_assert(ctx, cond, expected, msg, target);
         }
         &mir_term.TerminatorKind.Perform { effect_id, op_index, ref args, ref destination, ref target, is_tail_resumptive: _ } => {
+            let perform_dest_ty = ctx.get_local_type(destination.local);
+            codegen_size.reject_wide_continuation_value(ctx, perform_dest_ty.as_str(), "the result of this `perform`");
             // Per-op tail-resumptive classification (overrides MIR flag).
             // op_index is the op_name symbol index — same key used in the TR map.
             let is_tail_resumptive = ctx.is_tail_resumptive_op(effect_id.index, op_index);

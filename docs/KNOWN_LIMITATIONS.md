@@ -8,7 +8,7 @@ The goal of this file is to answer honestly: *if you write a Blood program today
 ## At a glance
 
 - **Self-hosting:** verified. 103K lines of Blood compile themselves through a three-generation byte-identical bootstrap. See "Self-hosting feature coverage" below for which features are exercised.
-- **Golden tests:** 728 pass, 0 fail (`./tools/health.sh` verifies this count). Golden tests cover program-level correctness, not systematic spec conformance. Traceability matrix at `.tmp/SPEC_TRACEABILITY.md`.
+- **Golden tests:** 732 pass, 0 fail (`./tools/health.sh` verifies this count). Golden tests cover program-level correctness, not systematic spec conformance. Traceability matrix at `.tmp/SPEC_TRACEABILITY.md`.
 - **Spec coverage:** 7 of 16 spec files fully implemented and tested. 3 partially implemented (Concurrency, Diagnostics, Stdlib). 1 has no tests (WCET/Real-time). See `.tmp/SPEC_TRACEABILITY.md` for details.
 - **Rust bootstrap:** builds and runs simple programs. Used as an escape hatch; not the primary development target. Diverged from selfhost on type unification in April before being corrected.
 - **Formal proofs:** 273 Coq theorems/lemmas across 22 theory files, 219 proved (Qed/Defined), 14 admitted. Three-tier structure (core soundness → feature interaction → composition). The proofs cover a core calculus formalization, not the compiler artifact directly. See `proofs/PROOF_ROADMAP.md`.
@@ -147,6 +147,23 @@ object is embedded in the runtime archive. `build_selfhost.sh` now assembles it 
 `-Wa,--noexecstack`, which adds only the note (symbols and `.text` byte-identical).
 Verified `RW` on all three artifact kinds after a full gate. **Binaries built before
 commit `211209f` still have executable stacks** — rebuild them.
+
+### GAP-15: Values wider than 8 bytes cannot cross `perform`/`resume` or a `return` clause (issue #6)
+
+`blood_perform`, `blood_continuation_resume_with_regions` and the `handler{N}_return`
+wrappers each pass one `i64` (`docs/spec/EFFECTS_CODEGEN.md`, which does not say what
+happens to wider values). Until 2026-12, an operation result such as a `String` or a
+24-byte struct was truncated to its first 8 bytes, with its stack slot overrun: programs
+printed wrong values or hit `stale reference detected`. A `with ... handle` block whose
+result was wider than 8 bytes made the compiler emit invalid IR.
+
+Such programs are now rejected at code generation with E0806 ("not yet implemented"), so
+they cannot miscompile. The limit applies to operation **results** and handle-block
+results; operation **arguments** are passed through memory and are not affected.
+Workaround: pass the larger value through a `&mut` parameter of the operation and resume
+with a scalar (golden test `t05_effect_resume_out_param`). Open: the real fix is a
+calling-convention change (a result slot provided by the performer, or boxing), which
+needs a design note and a two-stage bootstrap.
 
 ## Design decisions (intentional behavior, not gaps)
 
@@ -381,7 +398,7 @@ Effect handlers use `setjmp`/`longjmp` for non-resumptive control flow, not real
 
 Multi-shot continuations are not supported. The continuation table marks entries as consumed and panics on second resume ("single-shot violation").
 
-What works: tail-resumptive handlers (State, Reader, Writer — zero overhead), non-resumptive handlers (Cancel, Error, StaleReference — `longjmp` abort), single resume in non-tail position (immediate return). What doesn't: multi-shot, deferred resume, storing continuations, suspend/resume scheduling.
+What works: tail-resumptive handlers (State, Reader, Writer — zero overhead), non-resumptive handlers (Cancel, Error, StaleReference — `longjmp` abort), single resume in non-tail position (immediate return). What doesn't: multi-shot, deferred resume, storing continuations, suspend/resume scheduling, and operation or handle-block results wider than 8 bytes (rejected with E0806; see GAP-15).
 
 ## How to read this document
 

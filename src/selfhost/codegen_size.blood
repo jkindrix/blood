@@ -1188,3 +1188,37 @@ pub fn handler_state_field_slots(ctx: &mut codegen_ctx.CodegenCtx, ty: type_inte
     let size = llvm_type_size(llvm_ty.as_str());
     (size + 7) / 8
 }
+
+/// Rejects a value wider than 8 bytes that would cross a continuation or a
+/// handler's return clause.
+///
+/// `blood_perform`, `blood_continuation_resume_with_regions` and the
+/// `handler{N}_return` wrappers each carry one `i64` (see
+/// docs/spec/EFFECTS_CODEGEN.md). A wider value, such as a `String` or a
+/// struct of three `i64`s, was truncated to its first 8 bytes with its stack
+/// slot overrun, or was emitted as invalid IR (issue #6). Until the calling
+/// convention carries wide values, such programs are rejected here.
+///
+/// Callers check the *destination* of each crossing: every value passed to
+/// `resume(v)` lands in some `perform`'s destination, which has a concrete
+/// type even when the operation is generic, so checking `perform`
+/// destinations covers every resume value that can actually be delivered.
+pub fn reject_wide_continuation_value(ctx: &mut codegen_ctx.CodegenCtx, llvm_ty: &str, what: &str) {
+    let size = llvm_type_size(llvm_ty);
+    if size <= 8 {
+        return;
+    }
+    let mut msg = common.make_string("not yet implemented: ");
+    msg.push_str(what);
+    msg.push_str(" is ");
+    msg.push_str(codegen_types.format_u64(size).as_str());
+    msg.push_str(" bytes (LLVM type `");
+    msg.push_str(llvm_ty);
+    msg.push_str("`), but values wider than 8 bytes cannot yet cross `perform`/`resume` or a handler's `return` clause");
+    let note = common.make_string("Effect operations and handler return clauses currently pass values through a single i64. Wider values were truncated, corrupting memory (issue #6). Until wide values are supported, keep these values to at most 8 bytes and pass larger results through a `&mut` parameter.");
+    ctx.codegen_error_with_note_fatal(
+        codegen_ctx.CodegenErrorKind.UnsupportedOperation,
+        msg,
+        note,
+    );
+}

@@ -1,0 +1,25 @@
+// COMPILE_FAIL: struct resume value wider than 8 bytes (issue #6)
+// EXPECT: not yet implemented: the result of this `perform` is 24 bytes
+//
+// Not specific to String: any op result over 8 bytes was truncated. This
+// program printed a garbage integer instead of 6. Struct *arguments* to an
+// op are passed through memory and are unaffected; only results are.
+struct P { a: i64, b: i64, c: i64 }
+
+effect E { op give() -> P; }
+
+deep handler H for E {
+    return(x) { x }
+    op give() { resume(P { a: 1, b: 2, c: 3 }) }
+}
+
+fn body() -> i64 / {E} {
+    let g = perform E.give();
+    g.a + g.b + g.c
+}
+
+fn main() -> i32 {
+    let r = with H {} handle { body() };
+    println_i64(r);
+    0
+}

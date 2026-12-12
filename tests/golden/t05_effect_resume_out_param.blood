@@ -1,0 +1,24 @@
+// Workaround for issue #6: a result wider than 8 bytes cannot cross
+// perform/resume yet, so the op writes it through a `&mut` parameter and
+// resumes with a scalar. The E0806 note recommends this; keep it working.
+// EXPECT: 6
+// EXPECT: echo:x
+effect M { op fill(out: &mut String) -> i32; }
+
+deep handler H for M {
+    return(x) { x }
+    op fill(out) {
+        out.push_str("echo:x");
+        resume(0)
+    }
+}
+
+fn body() -> i32 / {M} {
+    let mut s = String.new();
+    perform M.fill(&mut s);
+    println_int(s.len() as i32);
+    println_str(s.as_str());
+    0
+}
+
+fn main() -> i32 { with H {} handle { body() } }

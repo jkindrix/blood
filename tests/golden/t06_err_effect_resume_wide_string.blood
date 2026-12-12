@@ -1,0 +1,22 @@
+// COMPILE_FAIL: resume value wider than 8 bytes (issue #6)
+// EXPECT: not yet implemented: the result of this `perform` is 24 bytes
+// EXPECT: cannot yet cross `perform`/`resume`
+//
+// perform/resume carry one i64. A `String` (24 bytes) was truncated to its
+// data pointer: this program printed length 1 and "l" instead of 3 and "lit".
+// It must be rejected until the calling convention carries wide values.
+effect M { op get() -> String; }
+
+deep handler H for M {
+    return(x) { x }
+    op get() { resume(String.from("lit")) }
+}
+
+fn body() -> i32 / {M} {
+    let s = perform M.get();
+    println_int(s.len() as i32);
+    println_str(s.as_str());
+    0
+}
+
+fn main() -> i32 { with H {} handle { body() } }
