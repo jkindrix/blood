@@ -145,7 +145,7 @@ fn parse_import(parser: &mut parser_base.Parser) -> ast.Import {
 
     // Hash import: use hash(prefix);
     if parser.check_next(token.TokenKind.LParen) {
-        let sym_len: u32 = parser.current.span.end - parser.current.span.start;
+        let sym_len: usize = parser.current.span.end - parser.current.span.start;
         if sym_len == 4 {
             parser.advance(); // consume "hash"
             parser.advance(); // consume "("
