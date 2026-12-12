@@ -2411,6 +2411,9 @@ fn type_is_freeze(ty: type_intern.TyId, structs: &Vec<Option<typeck_info.StructI
         }
         &type_intern.InternedTypeKind.Forall { params: _, body: _ } => false,
         &type_intern.InternedTypeKind.Ownership { qualifier: _, inner: _ } => false,
+        // An unresolved associated-type projection is not known to be Freeze,
+        // like the unresolved Infer/Param cases above.
+        &type_intern.InternedTypeKind.Projection { base_var: _, trait_def: _, assoc_name: _ } => false,
     }
 }
 
