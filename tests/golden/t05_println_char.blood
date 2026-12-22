@@ -1,12 +1,41 @@
-// Test: print_char and println_char builtins
+// Test: print_char and println_char builtins (ASCII and UTF-8)
 // EXPECT: H
 // EXPECT: i
+// EXPECT: Hi!
+// EXPECT: ñ€🚀
+// EXPECT: ñ
+// EXPECT: €
+// EXPECT: 🚀
+// EXPECT: �
+// EXPECT: �
 fn main() -> i32 {
+    // println_char ASCII
     let h: char = 'H';
-    println_char(h); // H
+    println_char(h);
 
     let i: char = 'i';
-    println_char(i); // i
+    println_char(i);
+
+    // print_char ASCII (no trailing newline)
+    print_char('H');
+    print_char('i');
+    print_char('!');
+    print_newline();
+
+    // print_char UTF-8 (2-, 3-, and 4-byte code points)
+    print_char(241 as char);
+    print_char(8364 as char);
+    print_char(0x1F680 as char);
+    print_newline();
+
+    // println_char UTF-8 (2-, 3-, and 4-byte code points)
+    println_char(241 as char);
+    println_char(8364 as char);
+    println_char(0x1F680 as char);
+
+    // Invalid Unicode scalar values (surrogate and > U+10FFFF) -> U+FFFD
+    println_char(0xD800 as char);
+    println_char(0x200000 as char);
 
     0
 }
