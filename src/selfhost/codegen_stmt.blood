@@ -82,11 +82,16 @@ pub fn emit_statement(
             let t_rval = blood_clock_millis();
             codegen_expr.emit_rvalue(ctx, dest.as_str(), dest_ty.as_str(), rvalue);
             @unsafe { STMT_T_ASSIGN_RVALUE_MS += blood_clock_millis() - t_rval; }
+            // Direct overwrite of a local kills any cached generation-validation proof.
+            if !place.is_static() && place.projection.len() == 0 {
+                ctx.invalidate_ref_local(place.local);
+            }
             // V1 gen ref propagation removed — fat refs (V2) carry generation
             // in the { ptr, i32 } struct itself, making _gen allocas unnecessary.
             @unsafe { STMT_T_ASSIGN_MS += blood_clock_millis() - t_arm; }
         }
         &mir_stmt.StatementKind.StorageLive(ref local) => {
+            ctx.invalidate_ref_local(*local);
             // In LLVM IR, storage is typically handled by alloca placement
             // For now, emit as a comment/no-op
             let name = ctx.local_alloca_name(*local);
@@ -95,6 +100,7 @@ pub fn emit_statement(
             ctx.newline();
         }
         &mir_stmt.StatementKind.StorageDead(ref local) => {
+            ctx.clear_validated_ref_locals();
             let name = ctx.local_alloca_name(*local);
             if ctx.is_region_allocated(*local) {
                 // Region-allocated local: free the heap allocation and unregister
@@ -144,6 +150,7 @@ pub fn emit_statement(
             }
         }
         &mir_stmt.StatementKind.Drop(ref place) => {
+            ctx.clear_validated_ref_locals();
             // Check if this is a ref type pointing to a region-allocated value
             let mut is_ref_region = false;
             let mut drop_size: u64 = 0;
@@ -182,6 +189,9 @@ pub fn emit_statement(
         &mir_stmt.StatementKind.Deinit(ref place) => {
             // Deinit - mark as uninitialized (no-op in simple codegen)
             let _ptr = codegen_place.emit_place_addr(ctx, place);
+            if !place.is_static() && place.projection.len() == 0 {
+                ctx.invalidate_ref_local(place.local);
+            }
             ctx.write("    ; deinit\n");
         }
         &mir_stmt.StatementKind.SetDiscriminant { ref place, variant_idx } => {
@@ -254,6 +264,7 @@ pub fn emit_statement(
             ctx.write("  call void @__builtin_safepoint_check()\n");
         }
         &mir_stmt.StatementKind.PushHandler { handler_id, ref state_place, ref state_kind, allocation_tier: _, inline_mode: _ } => {
+            ctx.clear_validated_ref_locals();
             // Effect handler push via evidence API.
             // Look up the effect_id for this handler.
             let effect_id_val = match ctx.lookup_handler_effect(handler_id.index) {
@@ -685,6 +696,7 @@ pub fn emit_statement(
             }
         }
         &mir_stmt.StatementKind.PopHandler { handler_id } => {
+            ctx.clear_validated_ref_locals();
             // Effect handler pop via evidence API
             let ev_cur = ctx.fresh_temp_cg();
             ctx.write_indent();
@@ -708,6 +720,7 @@ pub fn emit_statement(
             }
         }
         &mir_stmt.StatementKind.PushInlineHandler { effect_id, ref operations, ref dest } => {
+            ctx.clear_validated_ref_locals();
             // Inline effect handler push via evidence API
             let effect_id_val = codegen_types.format_u64(effect_id.index as u64);
 
@@ -1316,6 +1329,7 @@ pub fn emit_statement(
             ref state_place,
             ref destination,
         } => {
+            ctx.clear_validated_ref_locals();
             // Call the return clause wrapper: handler{N}_return(i64 body_result, ptr state) -> i64
             let (result_val, result_ty) = codegen_expr.emit_operand_typed(ctx, body_result);
             codegen_size.reject_wide_continuation_value(ctx, result_ty.as_str(), "the value passed to this handler's `return` clause");
@@ -1491,6 +1505,7 @@ pub fn emit_statement(
             handler_id,
             ref state_place,
         } => {
+            ctx.clear_validated_ref_locals();
             // Call the finally clause wrapper: handler{N}_finally(ptr state) -> void
             let state_ptr = match ctx.get_handler_state_shadow(handler_id.index) {
                 Option.Some(shadow) => shadow.clone(),
@@ -1574,6 +1589,7 @@ pub fn emit_statement(
             }
         }
         &mir_stmt.StatementKind.RegionExit { region_local } => {
+            ctx.clear_validated_ref_locals();
             // Emit region lifecycle: deactivate + exit_scope + conditional destroy
             // call void @blood_region_deactivate()
             // %sd = call i32 @blood_region_exit_scope(i64 %region_id)

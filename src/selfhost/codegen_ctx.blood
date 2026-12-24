@@ -457,6 +457,15 @@ pub struct CodegenCtx {
     pub perform_liveness: Vec<bool>,
     /// Number of locals (stride) for the perform_liveness grid.
     pub perform_liveness_locals: u32,
+    /// Forward must-validated reference locals at each block entry (for redundant
+    /// generational check elision). Empty when the function has no derefs.
+    pub gen_elision_in: Vec<bool>,
+    /// Stride (num_locals) for gen_elision_in.
+    pub gen_elision_locals: u32,
+    /// Per-local address-taken flags from mir_gen_elision (never elided).
+    pub gen_elision_addr_taken: Vec<bool>,
+    /// Live intra-block validated reference local flags updated as IR is emitted.
+    pub validated_ref_locals: Vec<bool>,
     /// Stack of active region LLVM register names.
     /// Pushed when blood_region_activate is called, popped when blood_region_deactivate is called.
     /// Used during Perform codegen to emit blood_continuation_add_suspended_region calls.
@@ -810,6 +819,10 @@ impl CodegenCtx {
             current_fn_def_id: 0,
             perform_liveness: Vec.new(),
             perform_liveness_locals: 0,
+            gen_elision_in: Vec.new(),
+            gen_elision_locals: 0,
+            gen_elision_addr_taken: Vec.new(),
+            validated_ref_locals: Vec.new(),
             active_regions: Vec.with_capacity(4),
             non_tail_resumptive_effects: hashmap.HashMapU64U32.with_capacity(8),
             effect_has_resume_hash: hashmap.HashMapU64U32.with_capacity(8),
@@ -940,6 +953,10 @@ impl CodegenCtx {
             current_fn_def_id: 0,
             perform_liveness: Vec.new(),
             perform_liveness_locals: 0,
+            gen_elision_in: Vec.new(),
+            gen_elision_locals: 0,
+            gen_elision_addr_taken: Vec.new(),
+            validated_ref_locals: Vec.new(),
             active_regions: Vec.with_capacity(4),
             non_tail_resumptive_effects: hashmap.HashMapU64U32.with_capacity(8),
             effect_has_resume_hash: hashmap.HashMapU64U32.with_capacity(8),
@@ -2514,6 +2531,72 @@ impl CodegenCtx {
         self.current_bb = mir_def.BasicBlockId.dummy();
         self.block_terminated_by_stmt = false;
         self.current_fn_def_id = 0;
+        self.gen_elision_in = Vec.new();
+        self.gen_elision_locals = 0;
+        self.gen_elision_addr_taken = Vec.new();
+        self.validated_ref_locals = Vec.new();
+    }
+
+    // ======== Generational Check Elision Tracking ========
+
+    /// Initializes the intra-block validated-ref set at entry to `block_id`.
+    pub fn init_block_validated_refs(self: &mut CodegenCtx, block_id: mir_def.BasicBlockId) {
+        let n = self.gen_elision_locals as usize;
+        if n == 0 || self.gen_elision_in.len() == 0 {
+            self.validated_ref_locals = Vec.new();
+            return;
+        }
+        let mut cur: Vec<bool> = Vec.with_capacity(n);
+        if self.in_ntr_body_fn_scope_idx >= 0 {
+            // Inside extracted NTR body_fn, conservatively clear cross-block state.
+            for i in 0usize..n {
+                cur.push(false);
+            }
+        } else {
+            let row = block_id.as_usize() * n;
+            for i in 0usize..n {
+                if row + i < self.gen_elision_in.len() {
+                    cur.push(self.gen_elision_in[row + i]);
+                } else {
+                    cur.push(false);
+                }
+            }
+        }
+        self.validated_ref_locals = cur;
+    }
+
+    /// Returns true if `local` is already known generation-valid at this point.
+    pub fn is_ref_local_validated(self: &CodegenCtx, local: mir_def.MirLocalId) -> bool {
+        let idx = local.as_usize();
+        if idx < self.validated_ref_locals.len() {
+            return self.validated_ref_locals[idx];
+        }
+        false
+    }
+
+    /// Records that `local` has just passed generation validation (unless address-taken).
+    pub fn mark_ref_local_validated(self: &mut CodegenCtx, local: mir_def.MirLocalId) {
+        let idx = local.as_usize();
+        if idx < self.validated_ref_locals.len() && idx < self.gen_elision_addr_taken.len() {
+            if !self.gen_elision_addr_taken[idx] {
+                self.validated_ref_locals[idx] = true;
+            }
+        }
+    }
+
+    /// Kills validated status for a single local after direct reassignment.
+    pub fn invalidate_ref_local(self: &mut CodegenCtx, local: mir_def.MirLocalId) {
+        let idx = local.as_usize();
+        if idx < self.validated_ref_locals.len() {
+            self.validated_ref_locals[idx] = false;
+        }
+    }
+
+    /// Clears all validated-ref knowledge after a potentially invalidating operation.
+    pub fn clear_validated_ref_locals(self: &mut CodegenCtx) {
+        for i in 0usize..self.validated_ref_locals.len() {
+            self.validated_ref_locals[i] = false;
+        }
     }
 
     // ======== Error Reporting ========
@@ -3466,6 +3549,10 @@ impl CodegenCtx {
             current_fn_def_id: 0,
             perform_liveness: Vec.new(),
             perform_liveness_locals: 0,
+            gen_elision_in: Vec.new(),
+            gen_elision_locals: 0,
+            gen_elision_addr_taken: Vec.new(),
+            validated_ref_locals: Vec.new(),
             active_regions: Vec.with_capacity(4),
             non_tail_resumptive_effects: hashmap.HashMapU64U32.new(),
             effect_has_resume_hash: hashmap.HashMapU64U32.new(),
