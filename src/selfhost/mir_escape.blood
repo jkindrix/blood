@@ -297,7 +297,7 @@ pub fn analyze_escapes(body: &mir_body.MirBody) -> EscapeAnalysis {
         // Analyze terminator
         match &block.terminator {
             &Option.Some(ref term) => {
-                analyze_terminator(term, &mut result);
+                analyze_terminator(term, body, &mut result);
             }
             &Option.None => {}
         }
@@ -529,7 +529,7 @@ fn analyze_statement(stmt: &mir_stmt.Statement, result: &mut EscapeAnalysis) {
 }
 
 /// Analyzes a terminator for escape behavior.
-fn analyze_terminator(term: &mir_term.Terminator, result: &mut EscapeAnalysis) {
+fn analyze_terminator(term: &mir_term.Terminator, body: &mir_body.MirBody, result: &mut EscapeAnalysis) {
     match &term.kind {
         &mir_term.TerminatorKind.Goto { target: _ } => {}
         &mir_term.TerminatorKind.SwitchInt { discr: _, targets: _ } => {}
@@ -559,9 +559,39 @@ fn analyze_terminator(term: &mir_term.Terminator, result: &mut EscapeAnalysis) {
             }
         }
         &mir_term.TerminatorKind.Resume { ref value, destination: _, target: _ } => {
+            // Resume passes `value` by copy/move (same by-value semantics as
+            // Return). A scalar primitive local (CommonTypes 2..=18: (), bool,
+            // ints, floats, char) cannot contain a pointer to local storage;
+            // marking it GlobalEscape would spuriously promote it to
+            // blood_persistent_alloc on every resume(x) call (e.g. State.get).
+            // Non-primitive operands retain GlobalEscape so propagate_ref_escapes
+            // still elevates any local whose reference escapes via resume(&x).
             match value {
                 &Option.Some(ref operand) => {
-                    mark_operand_escape_global(operand, result);
+                    let is_scalar_prim = match operand {
+                        &mir_types.Operand.Copy(ref place) => {
+                            let idx = place.local.as_usize();
+                            if idx < body.locals.len() {
+                                let tid = body.locals[idx].ty.index;
+                                tid >= 2 && tid <= 18
+                            } else {
+                                false
+                            }
+                        }
+                        &mir_types.Operand.Move(ref place) => {
+                            let idx = place.local.as_usize();
+                            if idx < body.locals.len() {
+                                let tid = body.locals[idx].ty.index;
+                                tid >= 2 && tid <= 18
+                            } else {
+                                false
+                            }
+                        }
+                        &mir_types.Operand.Constant(_) => true,
+                    };
+                    if !is_scalar_prim {
+                        mark_operand_escape_global(operand, result);
+                    }
                 }
                 &Option.None => {}
             }

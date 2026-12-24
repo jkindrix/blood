@@ -343,6 +343,15 @@ pub struct CodegenCtx {
     /// functions and for inline handler op bodies (which don't have
     /// a registered effect mapping).
     pub current_handler_op_uses_mprompt_resume: bool,
+    /// True while emitting a leaf tail-resumptive handler op body (deep handler,
+    /// tail-resumptive, and statically free of calls/performs/regions). Because
+    /// such an op cannot invalidate any generation, Resume codegen skips the
+    /// redundant @blood_effect_context_get_snapshot / @blood_snapshot_validate check.
+    pub current_handler_op_is_leaf_tr: bool,
+    /// Hash set of leaf tail-resumptive handler op body DefIds (value 1 = leaf TR).
+    leaf_tr_handler_op_body_hash: hashmap.HashMapU64U32,
+    /// Vec of leaf TR handler op body DefIds (for cloning to worker contexts).
+    pub leaf_tr_handler_op_body_ids: Vec<u32>,
     /// Hash set of handler op body DefIds.  Value 1 = is a handler op body.
     handler_op_body_hash: hashmap.HashMapU64U32,
     /// Vec of handler op body DefIds (for cloning to worker contexts).
@@ -782,6 +791,9 @@ impl CodegenCtx {
             handler_op_state_local: -1,
             handler_op_state_field_count: 0,
             current_handler_op_uses_mprompt_resume: false,
+            current_handler_op_is_leaf_tr: false,
+            leaf_tr_handler_op_body_hash: hashmap.HashMapU64U32.with_capacity(16),
+            leaf_tr_handler_op_body_ids: Vec.with_capacity(16),
             handler_op_body_hash: hashmap.HashMapU64U32.with_capacity(16),
             handler_op_body_ids: Vec.with_capacity(16),
             handler_op_body_effect_hash: hashmap.HashMapU64U32.with_capacity(16),
@@ -912,6 +924,9 @@ impl CodegenCtx {
             handler_op_state_local: -1,
             handler_op_state_field_count: 0,
             current_handler_op_uses_mprompt_resume: false,
+            current_handler_op_is_leaf_tr: false,
+            leaf_tr_handler_op_body_hash: hashmap.HashMapU64U32.with_capacity(16),
+            leaf_tr_handler_op_body_ids: Vec.with_capacity(16),
             handler_op_body_hash: hashmap.HashMapU64U32.with_capacity(16),
             handler_op_body_ids: Vec.with_capacity(16),
             handler_op_body_effect_hash: hashmap.HashMapU64U32.with_capacity(16),
@@ -1402,6 +1417,21 @@ impl CodegenCtx {
         let key: u64 = ((effect_def_id as u64) << 32) | (op_sym_index as u64);
         match self.tail_resumptive_ops.get(key) {
             Option.Some(v) => v == 1,
+            Option.None => false,
+        }
+    }
+
+    /// Registers a handler op body DefId as a leaf tail-resumptive op
+    /// (deep handler, tail-resumptive, and statically free of calls/performs/regions).
+    pub fn register_leaf_tr_handler_op_body(self: &mut CodegenCtx, body_def_id: u32) {
+        self.leaf_tr_handler_op_body_hash.insert(body_def_id as u64, 1u32);
+        self.leaf_tr_handler_op_body_ids.push(body_def_id);
+    }
+
+    /// Returns true if the handler op body DefId is classified as leaf tail-resumptive.
+    pub fn is_leaf_tr_handler_op_body(self: &CodegenCtx, body_def_id: u32) -> bool {
+        match self.leaf_tr_handler_op_body_hash.get(body_def_id as u64) {
+            Option.Some(_) => true,
             Option.None => false,
         }
     }
@@ -2807,6 +2837,7 @@ impl CodegenCtx {
     pub fn end_function(self: &mut CodegenCtx) {
         self.current_fn = Option.None;
         self.current_span = Option.None;
+        self.current_handler_op_is_leaf_tr = false;
     }
 
     /// Returns the current function name, or empty string if none.
@@ -3438,6 +3469,9 @@ impl CodegenCtx {
             handler_op_state_local: -1,
             handler_op_state_field_count: 0,
             current_handler_op_uses_mprompt_resume: false,
+            current_handler_op_is_leaf_tr: false,
+            leaf_tr_handler_op_body_hash: hashmap.HashMapU64U32.new(),
+            leaf_tr_handler_op_body_ids: Vec.new(),
             handler_op_body_hash: hashmap.HashMapU64U32.new(),
             handler_op_body_ids: Vec.new(),
             handler_op_body_effect_hash: hashmap.HashMapU64U32.new(),
@@ -3501,6 +3535,11 @@ impl CodegenCtx {
             let hbi_def_id = self.handler_op_body_ids[hbi];
             let hbi_state_count = self.handler_op_state_count(hbi_def_id);
             worker.register_handler_op_body(hbi_def_id, hbi_state_count);
+        }
+
+        // Copy leaf tail-resumptive handler op body set for worker Resume codegen.
+        for lbi in 0usize..self.leaf_tr_handler_op_body_ids.len() {
+            worker.register_leaf_tr_handler_op_body(self.leaf_tr_handler_op_body_ids[lbi]);
         }
 
         // Copy handler_op_body_effect entries so worker contexts can

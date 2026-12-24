@@ -366,6 +366,11 @@ pub fn generate_function_with_ctx(
     } else {
         false
     };
+    ctx.current_handler_op_is_leaf_tr = if ctx.is_handler_op && !ctx.current_handler_op_uses_mprompt_resume {
+        ctx.is_leaf_tr_handler_op_body(body.def_id.index)
+    } else {
+        false
+    };
 
     // NTR handler scope pre-scan — populate ctx.ntr_scopes for the current function.
     // mir_ntr_scope.analyze_ntr_scopes reports ALL handler scopes (TR and NTR); we

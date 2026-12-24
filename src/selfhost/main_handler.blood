@@ -100,6 +100,11 @@ pub struct HandlerInfo {
     returns: Vec<HandlerReturnInfo>,
     /// Handler finally clause infos.
     finallys: Vec<HandlerFinallyInfo>,
+    /// DefIds of deep handlers whose every op is tail-resumptive and leaf-pure
+    /// (no calls, performs, nested handlers, or regions). Registered with
+    /// flag bit 1 (value 2) in blood_evidence_register so rt_perform can take
+    /// the zero-bookkeeping inline fast path.
+    leaf_tr_handlers: Vec<u32>,
 }
 
 /// Return clause classification result.
@@ -374,20 +379,270 @@ fn classify_leaf_expr(expr: &hir_expr.Expr, state_count: u32) -> ReturnClauseKin
     }
 }
 
-/// Checks if an HIR expression is a tail-position resume call.
-/// TR = the body expression IS resume(...) directly. NTR = resume used
-/// in non-tail position or not present. Only walks through Block wrappers.
-fn expr_is_tail_resume(expr: &hir_expr.Expr) -> bool {
+/// Returns true if an expression contains `resume(...)`, `return`, or `?` (`Try`)
+/// anywhere in its tree. Used by `expr_is_tail_resume` to prove that statements
+/// preceding a tail `resume(...)` cannot capture/invoke the continuation or exit
+/// the handler op without resuming.
+fn expr_contains_resume_or_early_exit(expr: &hir_expr.Expr) -> bool {
     match &expr.kind {
         &hir_expr.ExprKind.Resume(_) => true,
-        &hir_expr.ExprKind.Block(ref block) => {
-            // TR only if the block has no stmts and the tail expr is resume
-            if block.stmts.len() != 0 { return false; }
-            match &block.expr {
-                &Option.Some(ref e) => expr_is_tail_resume(e.as_ref()),
+        &hir_expr.ExprKind.Return(_) => true,
+        &hir_expr.ExprKind.Try(_) => true,
+        &hir_expr.ExprKind.Literal(_) => false,
+        &hir_expr.ExprKind.Local(_) => false,
+        &hir_expr.ExprKind.Path(_) => false,
+        &hir_expr.ExprKind.Default => false,
+        &hir_expr.ExprKind.Error => false,
+        &hir_expr.ExprKind.Continue { label: _ } => false,
+        &hir_expr.ExprKind.Binary { operator: _, ref left, ref right } => {
+            expr_contains_resume_or_early_exit(left.as_ref()) || expr_contains_resume_or_early_exit(right.as_ref())
+        }
+        &hir_expr.ExprKind.Unary { operator: _, ref operand } => {
+            expr_contains_resume_or_early_exit(operand.as_ref())
+        }
+        &hir_expr.ExprKind.Call { ref callee, ref args } => {
+            if expr_contains_resume_or_early_exit(callee.as_ref()) { return true; }
+            for i in 0usize..args.len() {
+                if expr_contains_resume_or_early_exit(&args[i]) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.MethodCall { ref receiver, method: _, method_def: _, type_args: _, ref args } => {
+            if expr_contains_resume_or_early_exit(receiver.as_ref()) { return true; }
+            for i in 0usize..args.len() {
+                if expr_contains_resume_or_early_exit(&args[i]) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.Field { ref base, field: _ } => {
+            expr_contains_resume_or_early_exit(base.as_ref())
+        }
+        &hir_expr.ExprKind.Index { ref base, ref idx } => {
+            expr_contains_resume_or_early_exit(base.as_ref()) || expr_contains_resume_or_early_exit(idx.as_ref())
+        }
+        &hir_expr.ExprKind.Tuple(ref exprs) => {
+            for i in 0usize..exprs.len() {
+                if expr_contains_resume_or_early_exit(&exprs[i]) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.Array(ref array_expr) => {
+            match array_expr {
+                &hir_expr.ArrayExpr.List(ref exprs) => {
+                    for i in 0usize..exprs.len() {
+                        if expr_contains_resume_or_early_exit(&exprs[i]) { return true; }
+                    }
+                    false
+                }
+                &hir_expr.ArrayExpr.Repeat { ref val, count: _ } => {
+                    expr_contains_resume_or_early_exit(val.as_ref())
+                }
+            }
+        }
+        &hir_expr.ExprKind.Struct { path: _, ref fields, ref base } => {
+            for i in 0usize..fields.len() {
+                if expr_contains_resume_or_early_exit(&fields[i].val) { return true; }
+            }
+            match base {
+                &Option.Some(ref b) => expr_contains_resume_or_early_exit(b.as_ref()),
                 &Option.None => false,
             }
         }
+        &hir_expr.ExprKind.AnonRecord { ref fields } => {
+            for i in 0usize..fields.len() {
+                if expr_contains_resume_or_early_exit(&fields[i].val) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.Range { ref start, ref end_val, inclusive: _ } => {
+            let start_has = match start {
+                &Option.Some(ref e) => expr_contains_resume_or_early_exit(e.as_ref()),
+                &Option.None => false,
+            };
+            if start_has { return true; }
+            match end_val {
+                &Option.Some(ref e) => expr_contains_resume_or_early_exit(e.as_ref()),
+                &Option.None => false,
+            }
+        }
+        &hir_expr.ExprKind.Cast { ref expr, ty: _ } => {
+            expr_contains_resume_or_early_exit(expr.as_ref())
+        }
+        &hir_expr.ExprKind.Assign { ref target, ref val } => {
+            expr_contains_resume_or_early_exit(target.as_ref()) || expr_contains_resume_or_early_exit(val.as_ref())
+        }
+        &hir_expr.ExprKind.AssignOp { operator: _, ref target, ref val } => {
+            expr_contains_resume_or_early_exit(target.as_ref()) || expr_contains_resume_or_early_exit(val.as_ref())
+        }
+        &hir_expr.ExprKind.Block(ref block) => {
+            block_contains_resume_or_early_exit(block)
+        }
+        &hir_expr.ExprKind.If { ref condition, ref then_branch, ref else_branch } => {
+            if expr_contains_resume_or_early_exit(condition.as_ref()) { return true; }
+            if expr_contains_resume_or_early_exit(then_branch.as_ref()) { return true; }
+            match else_branch {
+                &Option.Some(ref e) => expr_contains_resume_or_early_exit(e.as_ref()),
+                &Option.None => false,
+            }
+        }
+        &hir_expr.ExprKind.Match { ref scrutinee, ref arms } => {
+            if expr_contains_resume_or_early_exit(scrutinee.as_ref()) { return true; }
+            for i in 0usize..arms.len() {
+                let arm = &arms[i];
+                match &arm.guard {
+                    &Option.Some(ref g) => {
+                        if expr_contains_resume_or_early_exit(g) { return true; }
+                    }
+                    &Option.None => {}
+                }
+                if expr_contains_resume_or_early_exit(&arm.body) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.Loop { label: _, ref body } => {
+            expr_contains_resume_or_early_exit(body.as_ref())
+        }
+        &hir_expr.ExprKind.Break { label: _, ref val } => {
+            match val {
+                &Option.Some(ref e) => expr_contains_resume_or_early_exit(e.as_ref()),
+                &Option.None => false,
+            }
+        }
+        &hir_expr.ExprKind.Closure { captures: _, params: _, return_ty: _, effects: _, body: _, body_id: _ } => {
+            false
+        }
+        &hir_expr.ExprKind.WithHandle { ref handler, ref body } => {
+            expr_contains_resume_or_early_exit(handler.as_ref()) || expr_contains_resume_or_early_exit(body.as_ref())
+        }
+        &hir_expr.ExprKind.InlineHandle { ref body, ref handlers } => {
+            if expr_contains_resume_or_early_exit(body.as_ref()) { return true; }
+            for i in 0usize..handlers.len() {
+                if expr_contains_resume_or_early_exit(&handlers[i].body) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.Perform { effect_def: _, op_def: _, op_name: _, ref args } => {
+            for i in 0usize..args.len() {
+                if expr_contains_resume_or_early_exit(&args[i]) { return true; }
+            }
+            false
+        }
+        &hir_expr.ExprKind.Region { name: _, ref stmts, ref expr } => {
+            for i in 0usize..stmts.len() {
+                if stmt_contains_resume_or_early_exit(&stmts[i]) { return true; }
+            }
+            match expr {
+                &Option.Some(ref e) => expr_contains_resume_or_early_exit(e.as_ref()),
+                &Option.None => false,
+            }
+        }
+        &hir_expr.ExprKind.Unsafe(ref inner) => {
+            expr_contains_resume_or_early_exit(inner.as_ref())
+        }
+        &hir_expr.ExprKind.Unchecked { checks: _, when_condition: _, ref body } => {
+            expr_contains_resume_or_early_exit(body.as_ref())
+        }
+        &hir_expr.ExprKind.Heap(ref inner) => {
+            expr_contains_resume_or_early_exit(inner.as_ref())
+        }
+        &hir_expr.ExprKind.Stack(ref inner) => {
+            expr_contains_resume_or_early_exit(inner.as_ref())
+        }
+        &hir_expr.ExprKind.ForIter { label: _, pattern: _, ref iter, ref body } => {
+            expr_contains_resume_or_early_exit(iter.as_ref()) || expr_contains_resume_or_early_exit(body.as_ref())
+        }
+    }
+}
+
+fn block_contains_resume_or_early_exit(block: &hir_expr.Block) -> bool {
+    for i in 0usize..block.stmts.len() {
+        if stmt_contains_resume_or_early_exit(&block.stmts[i]) { return true; }
+    }
+    match &block.expr {
+        &Option.Some(ref e) => expr_contains_resume_or_early_exit(e.as_ref()),
+        &Option.None => false,
+    }
+}
+
+fn stmt_contains_resume_or_early_exit(stmt: &hir_expr.Stmt) -> bool {
+    match stmt {
+        &hir_expr.Stmt.Let { pattern: _, ty: _, ref init, span: _ } => {
+            match init {
+                &Option.Some(ref e) => expr_contains_resume_or_early_exit(e),
+                &Option.None => false,
+            }
+        }
+        &hir_expr.Stmt.Expr { ref expr, has_semi: _ } => {
+            expr_contains_resume_or_early_exit(expr)
+        }
+        &hir_expr.Stmt.Item(_) => false,
+    }
+}
+
+/// Checks if an HIR expression is tail-resumptive: every normal exit path ends
+/// in a single tail `resume(...)` with no preceding `resume`, `return`, or `?`.
+/// Allows arbitrary non-resuming statements (e.g. `state = s; resume(())`) and
+/// branching (`if`/`match`) whose branches all tail-resume.
+fn expr_is_tail_resume(expr: &hir_expr.Expr) -> bool {
+    match &expr.kind {
+        &hir_expr.ExprKind.Resume(ref arg) => !expr_contains_resume_or_early_exit(arg.as_ref()),
+        &hir_expr.ExprKind.Block(ref block) => {
+            let n = block.stmts.len();
+            match &block.expr {
+                &Option.Some(ref e) => {
+                    for i in 0usize..n {
+                        if stmt_contains_resume_or_early_exit(&block.stmts[i]) {
+                            return false;
+                        }
+                    }
+                    expr_is_tail_resume(e.as_ref())
+                }
+                &Option.None => {
+                    if n == 0 { return false; }
+                    for i in 0usize..(n - 1) {
+                        if stmt_contains_resume_or_early_exit(&block.stmts[i]) {
+                            return false;
+                        }
+                    }
+                    match &block.stmts[n - 1] {
+                        &hir_expr.Stmt.Expr { ref expr, has_semi: _ } => expr_is_tail_resume(expr),
+                        &hir_expr.Stmt.Let { pattern: _, ty: _, init: _, span: _ } => false,
+                        &hir_expr.Stmt.Item(_) => false,
+                    }
+                }
+            }
+        }
+        &hir_expr.ExprKind.If { ref condition, ref then_branch, ref else_branch } => {
+            if expr_contains_resume_or_early_exit(condition.as_ref()) {
+                return false;
+            }
+            match else_branch {
+                &Option.Some(ref eb) => {
+                    expr_is_tail_resume(then_branch.as_ref()) && expr_is_tail_resume(eb.as_ref())
+                }
+                &Option.None => false,
+            }
+        }
+        &hir_expr.ExprKind.Match { ref scrutinee, ref arms } => {
+            if arms.len() == 0 || expr_contains_resume_or_early_exit(scrutinee.as_ref()) {
+                return false;
+            }
+            for i in 0usize..arms.len() {
+                let arm = &arms[i];
+                match &arm.guard {
+                    &Option.Some(ref g) => {
+                        if expr_contains_resume_or_early_exit(g) { return false; }
+                    }
+                    &Option.None => {}
+                }
+                if !expr_is_tail_resume(&arm.body) {
+                    return false;
+                }
+            }
+            true
+        }
+        &hir_expr.ExprKind.Unsafe(ref inner) => expr_is_tail_resume(inner.as_ref()),
+        &hir_expr.ExprKind.Unchecked { checks: _, when_condition: _, ref body } => expr_is_tail_resume(body.as_ref()),
         _ => false,
     }
 }
@@ -634,6 +889,197 @@ fn handler_op_is_tail_resumptive(
     for bi in 0usize..bodies.len() {
         if bodies[bi].body_id.index == body_id_index {
             return expr_is_tail_resume(&bodies[bi].body.expr);
+        }
+    }
+    false
+}
+
+/// Returns true if an expression tree is statically leaf-pure for handler
+/// dispatch specialization: contains no function/method calls, no effect
+/// performs, no nested handlers, no region blocks, no try/? operators, and
+/// no for-in iterators. Such a handler op body cannot observe or mutate the
+/// evidence stack, re-enter its own handler, or invalidate any allocation's
+/// generation counter.
+fn expr_is_leaf_pure(expr: &hir_expr.Expr) -> bool {
+    match &expr.kind {
+        &hir_expr.ExprKind.Literal(_) => true,
+        &hir_expr.ExprKind.Local(_) => true,
+        &hir_expr.ExprKind.Path(_) => true,
+        &hir_expr.ExprKind.Default => true,
+        &hir_expr.ExprKind.Error => false,
+        &hir_expr.ExprKind.Continue { label: _ } => true,
+        &hir_expr.ExprKind.Call { callee: _, args: _ } => false,
+        &hir_expr.ExprKind.MethodCall { receiver: _, method: _, method_def: _, type_args: _, args: _ } => false,
+        &hir_expr.ExprKind.Perform { effect_def: _, op_def: _, op_name: _, args: _ } => false,
+        &hir_expr.ExprKind.WithHandle { handler: _, body: _ } => false,
+        &hir_expr.ExprKind.InlineHandle { body: _, handlers: _ } => false,
+        &hir_expr.ExprKind.Region { name: _, stmts: _, expr: _ } => false,
+        &hir_expr.ExprKind.Try(_) => false,
+        &hir_expr.ExprKind.ForIter { label: _, pattern: _, iter: _, body: _ } => false,
+        &hir_expr.ExprKind.Closure { captures: _, params: _, return_ty: _, effects: _, body: _, body_id: _ } => true,
+        &hir_expr.ExprKind.Resume(ref e) => expr_is_leaf_pure(e.as_ref()),
+        &hir_expr.ExprKind.Binary { operator: _, ref left, ref right } => {
+            expr_is_leaf_pure(left.as_ref()) && expr_is_leaf_pure(right.as_ref())
+        }
+        &hir_expr.ExprKind.Unary { operator: _, ref operand } => {
+            expr_is_leaf_pure(operand.as_ref())
+        }
+        &hir_expr.ExprKind.Field { ref base, field: _ } => {
+            expr_is_leaf_pure(base.as_ref())
+        }
+        &hir_expr.ExprKind.Index { ref base, ref idx } => {
+            expr_is_leaf_pure(base.as_ref()) && expr_is_leaf_pure(idx.as_ref())
+        }
+        &hir_expr.ExprKind.Tuple(ref exprs) => {
+            for i in 0usize..exprs.len() {
+                if !expr_is_leaf_pure(&exprs[i]) { return false; }
+            }
+            true
+        }
+        &hir_expr.ExprKind.Array(ref array_expr) => {
+            match array_expr {
+                &hir_expr.ArrayExpr.List(ref exprs) => {
+                    for i in 0usize..exprs.len() {
+                        if !expr_is_leaf_pure(&exprs[i]) { return false; }
+                    }
+                    true
+                }
+                &hir_expr.ArrayExpr.Repeat { ref val, count: _ } => {
+                    expr_is_leaf_pure(val.as_ref())
+                }
+            }
+        }
+        &hir_expr.ExprKind.Struct { path: _, ref fields, ref base } => {
+            for i in 0usize..fields.len() {
+                if !expr_is_leaf_pure(&fields[i].val) { return false; }
+            }
+            match base {
+                &Option.Some(ref b) => expr_is_leaf_pure(b.as_ref()),
+                &Option.None => true,
+            }
+        }
+        &hir_expr.ExprKind.AnonRecord { ref fields } => {
+            for i in 0usize..fields.len() {
+                if !expr_is_leaf_pure(&fields[i].val) { return false; }
+            }
+            true
+        }
+        &hir_expr.ExprKind.Range { ref start, ref end_val, inclusive: _ } => {
+            let start_ok = match start {
+                &Option.Some(ref e) => expr_is_leaf_pure(e.as_ref()),
+                &Option.None => true,
+            };
+            if !start_ok { return false; }
+            match end_val {
+                &Option.Some(ref e) => expr_is_leaf_pure(e.as_ref()),
+                &Option.None => true,
+            }
+        }
+        &hir_expr.ExprKind.Cast { ref expr, ty: _ } => {
+            expr_is_leaf_pure(expr.as_ref())
+        }
+        &hir_expr.ExprKind.Assign { ref target, ref val } => {
+            expr_is_leaf_pure(target.as_ref()) && expr_is_leaf_pure(val.as_ref())
+        }
+        &hir_expr.ExprKind.AssignOp { operator: _, ref target, ref val } => {
+            expr_is_leaf_pure(target.as_ref()) && expr_is_leaf_pure(val.as_ref())
+        }
+        &hir_expr.ExprKind.Block(ref block) => {
+            block_is_leaf_pure(block)
+        }
+        &hir_expr.ExprKind.If { ref condition, ref then_branch, ref else_branch } => {
+            if !expr_is_leaf_pure(condition.as_ref()) { return false; }
+            if !expr_is_leaf_pure(then_branch.as_ref()) { return false; }
+            match else_branch {
+                &Option.Some(ref e) => expr_is_leaf_pure(e.as_ref()),
+                &Option.None => true,
+            }
+        }
+        &hir_expr.ExprKind.Match { ref scrutinee, ref arms } => {
+            if !expr_is_leaf_pure(scrutinee.as_ref()) { return false; }
+            for i in 0usize..arms.len() {
+                let arm = &arms[i];
+                match &arm.guard {
+                    &Option.Some(ref g) => {
+                        if !expr_is_leaf_pure(g) { return false; }
+                    }
+                    &Option.None => {}
+                }
+                if !expr_is_leaf_pure(&arm.body) { return false; }
+            }
+            true
+        }
+        &hir_expr.ExprKind.Loop { label: _, ref body } => {
+            expr_is_leaf_pure(body.as_ref())
+        }
+        &hir_expr.ExprKind.Return(ref opt) => {
+            match opt {
+                &Option.Some(ref e) => expr_is_leaf_pure(e.as_ref()),
+                &Option.None => true,
+            }
+        }
+        &hir_expr.ExprKind.Break { label: _, ref val } => {
+            match val {
+                &Option.Some(ref e) => expr_is_leaf_pure(e.as_ref()),
+                &Option.None => true,
+            }
+        }
+        &hir_expr.ExprKind.Unsafe(ref inner) => {
+            expr_is_leaf_pure(inner.as_ref())
+        }
+        &hir_expr.ExprKind.Unchecked { checks: _, when_condition: _, ref body } => {
+            expr_is_leaf_pure(body.as_ref())
+        }
+        &hir_expr.ExprKind.Heap(ref inner) => {
+            expr_is_leaf_pure(inner.as_ref())
+        }
+        &hir_expr.ExprKind.Stack(ref inner) => {
+            expr_is_leaf_pure(inner.as_ref())
+        }
+    }
+}
+
+fn block_is_leaf_pure(block: &hir_expr.Block) -> bool {
+    for i in 0usize..block.stmts.len() {
+        if !stmt_is_leaf_pure(&block.stmts[i]) { return false; }
+    }
+    match &block.expr {
+        &Option.Some(ref e) => expr_is_leaf_pure(e.as_ref()),
+        &Option.None => true,
+    }
+}
+
+fn stmt_is_leaf_pure(stmt: &hir_expr.Stmt) -> bool {
+    match stmt {
+        &hir_expr.Stmt.Let { pattern: _, ty: _, ref init, span: _ } => {
+            match init {
+                &Option.Some(ref e) => expr_is_leaf_pure(e),
+                &Option.None => true,
+            }
+        }
+        &hir_expr.Stmt.Expr { ref expr, has_semi: _ } => {
+            expr_is_leaf_pure(expr)
+        }
+        &hir_expr.Stmt.Item(_) => true,
+    }
+}
+
+fn handler_op_is_leaf_pure(
+    bodies: &Vec<hir_lower_ctx.BodyEntry>,
+    body_id_index: u32,
+) -> bool {
+    for bi in 0usize..bodies.len() {
+        if bodies[bi].body_id.index == body_id_index {
+            return expr_is_leaf_pure(&bodies[bi].body.expr);
+        }
+    }
+    false
+}
+
+fn is_handler_leaf_tr(leaf_tr_handlers: &Vec<u32>, handler_def_id: u32) -> bool {
+    for i in 0usize..leaf_tr_handlers.len() {
+        if leaf_tr_handlers[i] == handler_def_id {
+            return true;
         }
     }
     false
@@ -921,6 +1367,7 @@ pub fn collect_handler_info(
     let mut ops: Vec<HandlerOpInfo> = Vec.new();
     let mut returns: Vec<HandlerReturnInfo> = Vec.new();
     let mut finallys: Vec<HandlerFinallyInfo> = Vec.new();
+    let mut leaf_tr_handlers: Vec<u32> = Vec.new();
 
     for i in 0usize..items.len() {
         let entry = &items[i];
@@ -1029,6 +1476,8 @@ pub fn collect_handler_info(
 
                 // Collect operation infos + per-op tail-resumptive classification
                 let mut has_ntr_op = false;
+                let is_deep_handler = kind_val == 0;
+                let mut all_ops_leaf_tr = is_deep_handler && handler_def.op_impls.len() > 0;
                 for oi in 0usize..handler_def.op_impls.len() {
                     let op_impl = &handler_def.op_impls[oi];
 
@@ -1048,6 +1497,16 @@ pub fn collect_handler_info(
                         has_ntr_op = true;
                         // NTR always wins — overrides any previous TR from another handler
                         ctx.register_non_tail_resumptive_op(effect_def_id, op_impl.name.symbol.index);
+                    }
+
+                    // Leaf-TR classification: deep handler + tail-resumptive + no
+                    // calls/performs/regions/nested-handlers. Enables zero-bookkeeping
+                    // inline fast path in rt_perform and skips redundant Resume snapshot check.
+                    let op_is_leaf_tr = is_deep_handler && op_is_tr && handler_op_is_leaf_pure(bodies, op_impl.body_id.index);
+                    if op_is_leaf_tr {
+                        ctx.register_leaf_tr_handler_op_body(0x80000000 + op_impl.body_id.index);
+                    } else {
+                        all_ops_leaf_tr = false;
                     }
 
                     // Classify per-op: does the body contain `resume(...)`
@@ -1079,6 +1538,8 @@ pub fn collect_handler_info(
                 // evidence and runs the body inline (TR-only path).
                 if has_ntr_op {
                     ctx.register_non_tail_resumptive_effect(effect_def_id);
+                } else if all_ops_leaf_tr {
+                    leaf_tr_handlers.push(handler_def_id);
                 }
             }
             &hir_item.ItemKind.Fn(_) => {}
@@ -1108,7 +1569,7 @@ pub fn collect_handler_info(
         }
     }
 
-    HandlerInfo { ops, returns, finallys }
+    HandlerInfo { ops, returns, finallys, leaf_tr_handlers }
 }
 
 /// Finds the operation index within an effect definition by op DefId.
@@ -1929,8 +2390,11 @@ pub fn generate_handler_wrappers(
             }
 
             // Call blood_evidence_register — effect_id identifies the effect,
-            // but the registry entry is unique to this handler
+            // but the registry entry is unique to this handler.
+            // Flags word: bit 0 = is_deep, bit 1 = is_leaf_tr (zero-bookkeeping TR fast path).
             let is_deep_val = if ctx.handler_is_deep(opentry.handler_def_id) { 1usize } else { 0usize };
+            let is_leaf_tr_val = if is_handler_leaf_tr(&handler_info.leaf_tr_handlers, opentry.handler_def_id) { 2usize } else { 0usize };
+            let reg_flags = is_deep_val + is_leaf_tr_val;
             ir.push_str("  %reg_idx_");
             ir.push_str(hid_str.as_str());
             ir.push_str(" = call i64 @blood_evidence_register(ptr null, i64 ");
@@ -1940,7 +2404,7 @@ pub fn generate_handler_wrappers(
             ir.push_str(", i64 ");
             push_usize(&mut ir, op_count);
             ir.push_str(", i64 ");
-            push_usize(&mut ir, is_deep_val);
+            push_usize(&mut ir, reg_flags);
             ir.push_str(")\n");
             // Store registry index in per-handler global for PushHandler
             ir.push_str("  store i64 %reg_idx_");
