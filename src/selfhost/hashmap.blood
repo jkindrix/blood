@@ -15,6 +15,16 @@ module blood.hashmap;
 // current language capabilities. A generic HashMap<K, V> will be added once
 // closures and associated types are available (see Phase 3 of the roadmap).
 
+/// Rounds `cap` up to the next power of two (minimum 16) so all bucket
+/// indexing uses a single-cycle bitmask `& (capacity - 1)` instead of 64-bit `%`.
+fn next_pow2(cap: usize) -> usize {
+    let mut p: usize = 16;
+    while p < cap {
+        p = p * 2;
+    }
+    p
+}
+
 // ============================================================
 // Bucket types
 // ============================================================
@@ -60,10 +70,10 @@ impl HashMapU64U32 {
     /// Allocated bucket capacity.
     pub fn bucket_capacity(self: &HashMapU64U32) -> usize { self.capacity }
 
-    /// Create a hash map with initial capacity.
+    /// Create a hash map with initial capacity (rounded up to power of two).
     pub fn with_capacity(cap: usize) -> HashMapU64U32 {
-        let actual_cap = if cap < 16 { 16 as usize } else { cap };
-        let mut buckets: Vec<BucketU32> = Vec.new();
+        let actual_cap = next_pow2(cap);
+        let mut buckets: Vec<BucketU32> = Vec.with_capacity(actual_cap);
         for i in 0usize..actual_cap {
             buckets.push(BucketU32.Empty);
         }
@@ -83,6 +93,7 @@ impl HashMapU64U32 {
     fn ensure_capacity(self: &mut Self) {
         if self.capacity == 0 {
             self.capacity = 16;
+            self.buckets = Vec.with_capacity(16);
             for i in 0usize..self.capacity {
                 self.buckets.push(BucketU32.Empty);
             }
@@ -96,7 +107,8 @@ impl HashMapU64U32 {
     /// Double capacity and rehash.
     fn resize(self: &mut Self) {
         let new_cap = self.capacity * 2;
-        let mut new_buckets: Vec<BucketU32> = Vec.new();
+        let mask = new_cap - 1;
+        let mut new_buckets: Vec<BucketU32> = Vec.with_capacity(new_cap);
         let mut i: usize = 0;
         while i < new_cap {
             new_buckets.push(BucketU32.Empty);
@@ -108,7 +120,7 @@ impl HashMapU64U32 {
             match &self.buckets[i] {
                 BucketU32.Occupied { key, value } => {
                     let hash = hash_u64(&key);
-                    let mut idx = (hash as usize) % new_cap;
+                    let mut idx = (hash as usize) & mask;
                     let mut found = false;
                     while !found {
                         match &new_buckets[idx] {
@@ -116,13 +128,17 @@ impl HashMapU64U32 {
                                 new_buckets[idx] = BucketU32.Occupied { key: key, value: value };
                                 found = true;
                             }
-                            _ => {
-                                idx = (idx + 1) % new_cap;
+                            BucketU32.Occupied { key: _, value: _ } => {
+                                idx = (idx + 1) & mask;
+                            }
+                            BucketU32.Deleted => {
+                                idx = (idx + 1) & mask;
                             }
                         }
                     }
                 }
-                _ => {}
+                BucketU32.Empty => {}
+                BucketU32.Deleted => {}
             }
             i += 1;
         }
@@ -133,8 +149,9 @@ impl HashMapU64U32 {
     /// Insert a key-value pair.
     pub fn insert(self: &mut Self, key: u64, value: u32) {
         self.ensure_capacity();
+        let mask = self.capacity - 1;
         let hash = hash_u64(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -155,7 +172,7 @@ impl HashMapU64U32 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
     }
 
@@ -164,8 +181,9 @@ impl HashMapU64U32 {
         if self.capacity == 0 {
             return Option.None;
         }
+        let mask = self.capacity - 1;
         let hash = hash_u64(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -179,7 +197,7 @@ impl HashMapU64U32 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
         Option.None
     }
@@ -197,8 +215,9 @@ impl HashMapU64U32 {
         if self.capacity == 0 {
             return false;
         }
+        let mask = self.capacity - 1;
         let hash = hash_u64(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -214,7 +233,7 @@ impl HashMapU64U32 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
         false
     }
@@ -257,10 +276,10 @@ impl HashMapU64U64 {
         }
     }
 
-    /// Create a hash map with initial capacity.
+    /// Create a hash map with initial capacity (rounded up to power of two).
     pub fn with_capacity(cap: usize) -> HashMapU64U64 {
-        let actual_cap = if cap < 16 { 16 as usize } else { cap };
-        let mut buckets: Vec<BucketU64> = Vec.new();
+        let actual_cap = next_pow2(cap);
+        let mut buckets: Vec<BucketU64> = Vec.with_capacity(actual_cap);
         for i in 0usize..actual_cap {
             buckets.push(BucketU64.Empty);
         }
@@ -280,6 +299,7 @@ impl HashMapU64U64 {
     fn ensure_capacity(self: &mut Self) {
         if self.capacity == 0 {
             self.capacity = 16;
+            self.buckets = Vec.with_capacity(16);
             for i in 0usize..self.capacity {
                 self.buckets.push(BucketU64.Empty);
             }
@@ -293,7 +313,8 @@ impl HashMapU64U64 {
     /// Double capacity and rehash.
     fn resize(self: &mut Self) {
         let new_cap = self.capacity * 2;
-        let mut new_buckets: Vec<BucketU64> = Vec.new();
+        let mask = new_cap - 1;
+        let mut new_buckets: Vec<BucketU64> = Vec.with_capacity(new_cap);
         let mut i: usize = 0;
         while i < new_cap {
             new_buckets.push(BucketU64.Empty);
@@ -305,7 +326,7 @@ impl HashMapU64U64 {
             match &self.buckets[i] {
                 BucketU64.Occupied { key, value } => {
                     let hash = hash_u64(&key);
-                    let mut idx = (hash as usize) % new_cap;
+                    let mut idx = (hash as usize) & mask;
                     let mut found = false;
                     while !found {
                         match &new_buckets[idx] {
@@ -313,13 +334,17 @@ impl HashMapU64U64 {
                                 new_buckets[idx] = BucketU64.Occupied { key: key, value: value };
                                 found = true;
                             }
-                            _ => {
-                                idx = (idx + 1) % new_cap;
+                            BucketU64.Occupied { key: _, value: _ } => {
+                                idx = (idx + 1) & mask;
+                            }
+                            BucketU64.Deleted => {
+                                idx = (idx + 1) & mask;
                             }
                         }
                     }
                 }
-                _ => {}
+                BucketU64.Empty => {}
+                BucketU64.Deleted => {}
             }
             i += 1;
         }
@@ -330,8 +355,9 @@ impl HashMapU64U64 {
     /// Insert a key-value pair.
     pub fn insert(self: &mut Self, key: u64, value: u64) {
         self.ensure_capacity();
+        let mask = self.capacity - 1;
         let hash = hash_u64(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -352,7 +378,7 @@ impl HashMapU64U64 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
     }
 
@@ -361,8 +387,9 @@ impl HashMapU64U64 {
         if self.capacity == 0 {
             return Option.None;
         }
+        let mask = self.capacity - 1;
         let hash = hash_u64(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -376,7 +403,7 @@ impl HashMapU64U64 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
         Option.None
     }
@@ -394,8 +421,9 @@ impl HashMapU64U64 {
         if self.capacity == 0 {
             return false;
         }
+        let mask = self.capacity - 1;
         let hash = hash_u64(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -411,7 +439,7 @@ impl HashMapU64U64 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
         false
     }
@@ -434,15 +462,13 @@ impl HashMapU64U64 {
 // Hash functions
 // ============================================================
 
-/// FNV-1a hash for u64.
+/// SplitMix64 finalizer hash for u64 — full 64-bit avalanche without an
+/// 8-iteration byte loop, distributing entropy into low bits for bitmask indexing.
 pub fn hash_u64(v: &u64) -> u64 {
-    let mut h: u64 = 14695981039346656037;
-    let val = *v;
-    for i in 0u32..8 {
-        h = h ^ ((val >> (i * 8)) & 255);
-        h *= 1099511628211;
-    }
-    h
+    let mut x: u64 = *v + 11400714819323198485;
+    x = (x ^ (x >> 30u64)) * 13787848793156543929;
+    x = (x ^ (x >> 27u64)) * 10723151780598845931;
+    x ^ (x >> 31u64)
 }
 
 /// FNV-1a hash for a byte slice (string).
@@ -483,15 +509,12 @@ pub fn hash_string(s: &String) -> u64 {
     hash_str(s.as_str())
 }
 
-/// FNV-1a hash for u32.
+/// SplitMix64 finalizer hash for u32.
 pub fn hash_u32(v: &u32) -> u64 {
-    let mut h: u64 = 14695981039346656037;
-    let val = *v;
-    for i in 0u32..4 {
-        h = h ^ (((val >> (i * 8)) & 255) as u64);
-        h *= 1099511628211;
-    }
-    h
+    let mut x: u64 = (*v as u64) + 11400714819323198485;
+    x = (x ^ (x >> 30u64)) * 13787848793156543929;
+    x = (x ^ (x >> 27u64)) * 10723151780598845931;
+    x ^ (x >> 31u64)
 }
 
 /// Combine two u32 values into a single u64 key for hashing.
@@ -527,10 +550,10 @@ impl HashMapU32U32 {
         }
     }
 
-    /// Create a hash map with initial capacity.
+    /// Create a hash map with initial capacity (rounded up to power of two).
     pub fn with_capacity(cap: usize) -> HashMapU32U32 {
-        let actual_cap = if cap < 16 { 16 as usize } else { cap };
-        let mut buckets: Vec<BucketU32U32> = Vec.new();
+        let actual_cap = next_pow2(cap);
+        let mut buckets: Vec<BucketU32U32> = Vec.with_capacity(actual_cap);
         for i in 0usize..actual_cap {
             buckets.push(BucketU32U32.Empty);
         }
@@ -555,6 +578,7 @@ impl HashMapU32U32 {
     fn ensure_capacity(self: &mut Self) {
         if self.capacity == 0 {
             self.capacity = 16;
+            self.buckets = Vec.with_capacity(16);
             for i in 0usize..self.capacity {
                 self.buckets.push(BucketU32U32.Empty);
             }
@@ -568,7 +592,8 @@ impl HashMapU32U32 {
     /// Double capacity and rehash.
     fn resize(self: &mut Self) {
         let new_cap = self.capacity * 2;
-        let mut new_buckets: Vec<BucketU32U32> = Vec.new();
+        let mask = new_cap - 1;
+        let mut new_buckets: Vec<BucketU32U32> = Vec.with_capacity(new_cap);
         let mut i: usize = 0;
         while i < new_cap {
             new_buckets.push(BucketU32U32.Empty);
@@ -580,7 +605,7 @@ impl HashMapU32U32 {
             match &self.buckets[i] {
                 BucketU32U32.Occupied { key, value } => {
                     let hash = hash_u32(&key);
-                    let mut idx = (hash as usize) % new_cap;
+                    let mut idx = (hash as usize) & mask;
                     let mut found = false;
                     while !found {
                         match &new_buckets[idx] {
@@ -588,8 +613,11 @@ impl HashMapU32U32 {
                                 new_buckets[idx] = BucketU32U32.Occupied { key: key, value: value };
                                 found = true;
                             }
-                            _ => {
-                                idx = (idx + 1) % new_cap;
+                            BucketU32U32.Occupied { key: _, value: _ } => {
+                                idx = (idx + 1) & mask;
+                            }
+                            BucketU32U32.Deleted => {
+                                idx = (idx + 1) & mask;
                             }
                         }
                     }
@@ -606,8 +634,9 @@ impl HashMapU32U32 {
     /// Insert a key-value pair.
     pub fn insert(self: &mut Self, key: u32, value: u32) {
         self.ensure_capacity();
+        let mask = self.capacity - 1;
         let hash = hash_u32(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -628,7 +657,7 @@ impl HashMapU32U32 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
     }
 
@@ -637,8 +666,9 @@ impl HashMapU32U32 {
         if self.capacity == 0 {
             return Option.None;
         }
+        let mask = self.capacity - 1;
         let hash = hash_u32(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -652,7 +682,7 @@ impl HashMapU32U32 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
         Option.None
     }
@@ -670,8 +700,9 @@ impl HashMapU32U32 {
         if self.capacity == 0 {
             return false;
         }
+        let mask = self.capacity - 1;
         let hash = hash_u32(&key);
-        let mut idx = (hash as usize) % self.capacity;
+        let mut idx = (hash as usize) & mask;
 
         for probes in 0usize..self.capacity {
             match &self.buckets[idx] {
@@ -687,7 +718,7 @@ impl HashMapU32U32 {
                     }
                 }
             }
-            idx = (idx + 1) % self.capacity;
+            idx = (idx + 1) & mask;
         }
         false
     }

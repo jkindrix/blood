@@ -2493,20 +2493,27 @@ pub fn emit_rvalue(
     dest_type: &str,
     rvalue: &mir_types.Rvalue,
 ) {
+    let timings_on = common.timings();
     match rvalue {
         &mir_types.Rvalue.Use(ref operand) => {
-            let t_arm = blood_clock_millis();
-            @unsafe { RV_C_USE += 1; }
+            let t_arm = if timings_on {
+                @unsafe { RV_C_USE += 1; }
+                blood_clock_millis()
+            } else { 0 };
             let (val, ty) = emit_operand_typed(ctx, operand);
             // Skip store for unit type {} — it has zero size in LLVM
             if !str_eq(ty.as_str(), "{}") {
                 ctx.emit_store(ty.as_str(), val.as_str(), dest);
             }
-            @unsafe { RV_T_USE_MS += blood_clock_millis() - t_arm; }
+            if timings_on {
+                @unsafe { RV_T_USE_MS += blood_clock_millis() - t_arm; }
+            }
         }
         &mir_types.Rvalue.Ref { ref place, mutable: _ } => {
-            let t_arm = blood_clock_millis();
-            @unsafe { RV_C_REF += 1; }
+            let t_arm = if timings_on {
+                @unsafe { RV_C_REF += 1; }
+                blood_clock_millis()
+            } else { 0 };
             let addr = codegen_place.emit_place_data_ptr(ctx, place);
             // Create generational fat reference: { ptr, gen:i32 }
             // %tmp1 = insertvalue { ptr, i32 } zeroinitializer, ptr %addr, 0
@@ -2647,160 +2654,73 @@ pub fn emit_rvalue(
             }
             // store { ptr, i32 } %tmp2, ptr %dest
             ctx.emit_store_cg("{ ptr, i32 }", &tmp2, dest);
-            @unsafe { RV_T_REF_MS += blood_clock_millis() - t_arm; }
+            if timings_on {
+                @unsafe { RV_T_REF_MS += blood_clock_millis() - t_arm; }
+            }
         }
         &mir_types.Rvalue.BinaryOp { operator: ref bin_op, ref left, ref right } => {
-            let t_arm = blood_clock_millis();
-            @unsafe { RV_C_BINOP += 1; }
-            // S98: short-circuit &str equality through @str_eq runtime to avoid
-            // the {ptr,i64} aggregate-extract path's pointer-equality miscompile.
-            if try_emit_binop_str_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S99: same routing for direct String == String — `{ ptr, i64, i64 }`
-            // aggregate extracts to data ptr and pointer-compares; needs byte
-            // comparison instead. Builds { ptr, i64 } views and dispatches to
-            // the same @str_eq runtime function.
-            if try_emit_binop_string_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S100: extends the String-eq family to `&String` operands. Loaded
-            // value is `{ ptr, i32 }` (fat ref), not the String aggregate, so
-            // the default path pointer-compares two distinct alloca addresses.
-            // Derefs each operand to load the underlying String, then runs
-            // through the same @str_eq pipeline S99 set up.
-            if try_emit_binop_string_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S103-B: closes the multi-layer-ref hole left by S100. `& &String`
-            // loads as `{ ptr, i32 }` (outer fat ref) whose ptr addresses the
-            // inner ref's alloca, which itself loads as another `{ ptr, i32 }`.
-            // Same root cause as S100 but one indirection deeper.
-            if try_emit_binop_string_ref_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S102: extends the eq family to slice operands. `&[T]` loads as
-            // `{ ptr, i64 }` (data ptr + element count) — same shape as `&str`
-            // but with element count instead of byte count. Default path
-            // extracts the ptr field and pointer-compares — wrong for distinct
-            // allocations. Multiplies count by elem_size to get byte length,
-            // builds `{ ptr, i64-bytes }` view, and dispatches via the same
-            // @str_eq runtime. Correct for integer-element slices; see
-            // try_emit_binop_slice_eq's comment for the float/aggregate caveat.
-            if try_emit_binop_slice_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S103-C: extends the eq family to `Vec<T>` value operands. Vec
-            // loads as `{ ptr, i64, i64 }` (data + len + cap); default path
-            // picks data ptr and pointer-compares — wrong for distinct
-            // allocations regardless of content. Multiplies len by elem_size
-            // to a byte count, drops cap to match the `{ ptr, i64 }` view,
-            // dispatches through @str_eq. Same partial-fix caveat as slice
-            // eq for float/aggregate elements.
-            if try_emit_binop_vec_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S103-C: handles the `&Vec<T>` shape parallel to vec_eq. The fat
-            // ref `{ ptr, i32 }` derefs to the Vec aggregate before reusing
-            // the same view-extract + @str_eq pipeline. Mirrors S100's split
-            // between String value and `&String` ref handlers.
-            if try_emit_binop_vec_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S106: dispatches `==` and `!=` on a user-defined type with an
-            // `impl PartialEq` (manual or `#[derive(PartialEq)]`). Looks up
-            // the user's `eq` method via the codegen registry; if present,
-            // materializes both operands as `{ ptr, i32 }` fat-refs and
-            // calls the method directly. Closes the S105 typeck/codegen UX
-            // gap where derived/manual PartialEq impls pass typeck but
-            // reach S104-B's fatal because the default binop path extracts
-            // only field 0 of a multi-field aggregate. Single-layer ref
-            // only.
-            if try_emit_binop_user_partial_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S109: builtin Option<T> / Result<T,E> `==` and `!=`. S105
-            // auto-derives PartialEq for these via the builtin-Adt fallback
-            // in `type_is_implicitly_partial_eq`, but neither has an `eq`
-            // method registered (no stdlib `impl PartialEq for Option<T>`),
-            // so user_partial_eq above doesn't fire and the default path
-            // would hit S104-B's fatal. This dispatcher loads discriminants,
-            // compares them, and on match dispatches per-variant payload
-            // compare via dispatch_eq_element_typed (which recurses into
-            // nested Option/Result/Tuple/Array elements).
-            if try_emit_binop_enum_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S109: `&Option<T>` / `&Result<T,E>` mirror with one Ref
-            // unwrap. The fat-ref `{ ptr, i32 }` derefs to the wrapper
-            // aggregate before reusing emit_enum_eq_typed.
-            if try_emit_binop_enum_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S107: tuple `(T1, .., Tn) == ..` and `!=`. S105 auto-derives
-            // PartialEq for tuples whose elements are PartialEq; pre-S107
-            // the multi-field aggregate reached S104-B's fatal. This
-            // dispatcher emits per-element extractvalue + recursive eq
-            // dispatch (nested tuples/arrays handled by recursion) +
-            // AND-chain.
-            if try_emit_binop_tuple_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S108: `&Tuple == &Tuple` mirror with one Ref unwrap. The
-            // fat-ref `{ ptr, i32 }` derefs to the tuple aggregate before
-            // reusing S107's emit_tuple_eq_typed pipeline. Matches the
-            // S99/S100 String value/ref split convention.
-            if try_emit_binop_tuple_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S107: array `[T; N] == ..` and `!=`. Pre-S107 the default
-            // path's aggregate guard checks `{` not `[`, so `[N x T]`
-            // reached `icmp eq [N x T]` and llc rejected. This dispatcher
-            // mirrors tuple_eq with index-based extractvalue.
-            if try_emit_binop_array_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S108: `&[T; N] == &[T; N]` mirror with one Ref unwrap.
-            // Same Ref-deref step as tuple_ref_eq, then reuses S107's
-            // emit_array_eq_typed pipeline.
-            if try_emit_binop_array_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S110: `& &Option<T>` / `& &Result<T,E>` mirror with two Ref
-            // unwraps. Outer `{ ptr, i32 }` field 0 addresses the inner ref's
-            // alloca; load `{ ptr, i32 }` to recover the inner ref SSA, then
-            // chain into emit_enum_eq_typed via extract_aggregate_ref_value.
-            if try_emit_binop_enum_ref_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S110: `& &Tuple == & &Tuple` mirror with two Ref unwraps.
-            // Same outer/inner deref pattern, then reuses S107's
-            // emit_tuple_eq_typed pipeline.
-            if try_emit_binop_tuple_ref_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
-            }
-            // S110: `& &[T; N] == & &[T; N]` mirror with two Ref unwraps.
-            // Same outer/inner deref pattern, then reuses S107's
-            // emit_array_eq_typed pipeline.
-            if try_emit_binop_array_ref_ref_eq(ctx, bin_op, left, right, dest) {
-                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
-                return;
+            let t_arm = if timings_on {
+                @unsafe { RV_C_BINOP += 1; }
+                blood_clock_millis()
+            } else { 0 };
+            // Fast path: the 17 structural-equality dispatchers below ONLY apply to
+            // `==`/`!=` on non-primitive types (strings, slices, Vecs, ADTs, tuples,
+            // arrays, and refs to them). Checking operator + scalar-primitive TyId
+            // (CommonTypes 3..=18: bool, ints, floats, char) once skips all 17 probes
+            // for arithmetic/ordering/bitwise ops and primitive equality (~95% of binops).
+            let is_eq_op = match bin_op {
+                &mir_types.MirBinOp.Eq => true,
+                &mir_types.MirBinOp.Ne => true,
+                &mir_types.MirBinOp.Add => false,
+                &mir_types.MirBinOp.Sub => false,
+                &mir_types.MirBinOp.Mul => false,
+                &mir_types.MirBinOp.Div => false,
+                &mir_types.MirBinOp.Rem => false,
+                &mir_types.MirBinOp.Lt => false,
+                &mir_types.MirBinOp.Le => false,
+                &mir_types.MirBinOp.Gt => false,
+                &mir_types.MirBinOp.Ge => false,
+                &mir_types.MirBinOp.BitAnd => false,
+                &mir_types.MirBinOp.BitOr => false,
+                &mir_types.MirBinOp.BitXor => false,
+                &mir_types.MirBinOp.Shl => false,
+                &mir_types.MirBinOp.Shr => false,
+                &mir_types.MirBinOp.AddChecked => false,
+                &mir_types.MirBinOp.SubChecked => false,
+                &mir_types.MirBinOp.MulChecked => false,
+            };
+            let check_structural_eq = if is_eq_op {
+                match operand_ty_id(ctx, left) {
+                    Option.Some(id) => !(id.index >= 3 && id.index <= 18),
+                    Option.None => true,
+                }
+            } else {
+                false
+            };
+            if check_structural_eq {
+                if try_emit_binop_str_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_string_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_string_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_string_ref_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_slice_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_vec_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_vec_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_user_partial_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_enum_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_enum_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_tuple_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_tuple_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_array_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_array_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_enum_ref_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_tuple_ref_ref_eq(ctx, bin_op, left, right, dest)
+                    || try_emit_binop_array_ref_ref_eq(ctx, bin_op, left, right, dest)
+                {
+                    if timings_on {
+                        @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
+                    }
+                    return;
+                }
             }
             // Get typed operands
             let (left_val, left_ty) = emit_operand_typed(ctx, left);
@@ -2838,7 +2758,9 @@ pub fn emit_rvalue(
             } else {
                 ctx.emit_store_cg(left_ty.as_str(), &result, dest);
             }
-            @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
+            if timings_on {
+                @unsafe { RV_T_BINOP_MS += blood_clock_millis() - t_arm; }
+            }
         }
         &mir_types.Rvalue.UnaryOp { operator: ref un_op, ref operand } => {
             let (val, ty) = emit_operand_typed(ctx, operand);
@@ -2931,8 +2853,10 @@ pub fn emit_rvalue(
             }
         }
         &mir_types.Rvalue.Cast { ref operand, ref target_ty } => {
-            let t_arm = blood_clock_millis();
-            @unsafe { RV_C_CAST += 1; }
+            let t_arm = if timings_on {
+                @unsafe { RV_C_CAST += 1; }
+                blood_clock_millis()
+            } else { 0 };
             // Special case: FnDef constant cast to integer. Use the raw function
             // pointer (not the fat-pointer wrapper) so that `fn as u64` gives
             // the direct function address expected by low-level APIs like thread_spawn.
@@ -3137,13 +3061,19 @@ pub fn emit_rvalue(
                 };
                 ctx.emit_store_cg(tgt_llvm.as_str(), &result, dest);
             }
-            @unsafe { RV_T_CAST_MS += blood_clock_millis() - t_arm; }
+            if timings_on {
+                @unsafe { RV_T_CAST_MS += blood_clock_millis() - t_arm; }
+            }
         }
         &mir_types.Rvalue.Aggregate { ref kind, ref operands } => {
-            let t_arm = blood_clock_millis();
-            @unsafe { RV_C_AGG += 1; }
+            let t_arm = if timings_on {
+                @unsafe { RV_C_AGG += 1; }
+                blood_clock_millis()
+            } else { 0 };
             emit_aggregate(ctx, dest, dest_type, kind, operands);
-            @unsafe { RV_T_AGG_MS += blood_clock_millis() - t_arm; }
+            if timings_on {
+                @unsafe { RV_T_AGG_MS += blood_clock_millis() - t_arm; }
+            }
         }
         &mir_types.Rvalue.Len(ref place) => {
             // For slices - load the length field

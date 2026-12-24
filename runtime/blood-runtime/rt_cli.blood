@@ -48,17 +48,33 @@ pub fn rt_args_get(index: i32) -> rt_string.FatStr {
 // Clock
 // ============================================================================
 
+// Per-thread 16-byte timespec scratch buffer allocated once via libc (zero
+// generation-registry overhead, zero per-call alloc/free, thread-safe via TLS).
+#[thread_local]
+static mut CLOCK_TS_BUF: *mut u8 = @unsafe { 0 as *mut u8 };
+
+fn ensure_clock_ts_buf() -> i64 {
+    @unsafe {
+        let addr: i64 = alloc.ptr_to_addr(CLOCK_TS_BUF);
+        if addr != 0 {
+            return addr;
+        }
+        let p: *mut u8 = libc.sys_calloc(1, 16);
+        CLOCK_TS_BUF = p;
+        alloc.ptr_to_addr(p)
+    }
+}
+
 // u64 @blood_clock_millis()
 #[export_name = "blood_clock_millis"]
 pub fn rt_blood_clock_millis() -> u64 {
     // timespec: { tv_sec: i64, tv_nsec: i64 } = 16 bytes
-    let ts_addr: i64 = alloc.rt_blood_alloc_simple(16);
+    let ts_addr: i64 = ensure_clock_ts_buf();
     let ts_ptr: *mut u8 = alloc.addr_to_ptr(ts_addr);
     libc.sys_clock_gettime(libc.CLOCK_MONOTONIC(), ts_ptr);
     @unsafe {
         let sec: i64 = ptr_read_i64(ts_addr as u64);
         let nsec: i64 = ptr_read_i64((ts_addr + 8) as u64);
-        alloc.rt_blood_free_simple(ts_addr);
         (sec * 1000 + nsec / 1000000) as u64
     }
 }
@@ -66,13 +82,12 @@ pub fn rt_blood_clock_millis() -> u64 {
 // u64 @blood_clock_nanos()
 #[export_name = "blood_clock_nanos"]
 pub fn rt_blood_clock_nanos() -> u64 {
-    let ts_addr: i64 = alloc.rt_blood_alloc_simple(16);
+    let ts_addr: i64 = ensure_clock_ts_buf();
     let ts_ptr: *mut u8 = alloc.addr_to_ptr(ts_addr);
     libc.sys_clock_gettime(libc.CLOCK_MONOTONIC(), ts_ptr);
     @unsafe {
         let sec: i64 = ptr_read_i64(ts_addr as u64);
         let nsec: i64 = ptr_read_i64((ts_addr + 8) as u64);
-        alloc.rt_blood_free_simple(ts_addr);
         (sec * 1000000000 + nsec) as u64
     }
 }
