@@ -74,6 +74,25 @@ fn snap_set_cap(snap: i64, v: i64) { rt_evidence.write_i64(snap + 16, v); }
 #[export_name = "blood_perform"]
 pub fn rt_perform(effect_id: i64, op_index: i32, args: *mut u8, arg_count: i64, continuation: i64) -> i64 {
     @unsafe {
+        // ULTRA-FAST PATH: leaf tail-resumptive handler at top of evidence stack.
+        // Inline cache is strictly synchronized with CURRENT_EVIDENCE on every
+        // push/pop/remove/insert/set_current. When bit 1 (is_leaf_tr) is set and
+        // continuation == 0, the handler op is statically proven to perform no
+        // effects and make no calls, so it cannot observe or mutate the evidence
+        // stack — ev_remove, deep_push, deep_pop, and ev_insert are provably dead.
+        if rt_evidence.get_inline_evidence_id() == effect_id {
+            if continuation == 0 {
+                let inline_flags: i64 = rt_evidence.get_inline_flags();
+                if (inline_flags & 2) != 0 {
+                    let ops_addr: i64 = rt_evidence.get_inline_ops_addr();
+                    let fn_addr: i64 = rt_evidence.read_i64(ops_addr + (op_index as i64) * 8);
+                    let fn_ptr: *const u8 = alloc.addr_to_cptr(fn_addr);
+                    let state_ptr: *mut u8 = alloc.addr_to_ptr(rt_evidence.get_inline_state_addr());
+                    return IndirectCall.call_handler_op(fn_ptr, state_ptr, args, arg_count, 0);
+                }
+            }
+        }
+
         let ev: i64 = rt_evidence.get_current_evidence_addr();
         if ev == 0 {
             rt_panic.rt_panic("perform: no evidence vector (no handler in scope)");
@@ -85,10 +104,7 @@ pub fn rt_perform(effect_id: i64, op_index: i32, args: *mut u8, arg_count: i64, 
         if rt_evidence.get_inline_evidence_id() == effect_id {
             let len: i64 = rt_evidence.ev_len(ev);
             if len > 0 {
-                let last: i64 = len - 1;
-                if rt_evidence.ev_read_effect_id(ev, last) == effect_id {
-                    pos = last;
-                }
+                pos = len - 1;
             }
         }
 

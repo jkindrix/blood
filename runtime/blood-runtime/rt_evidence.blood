@@ -39,8 +39,14 @@ pub fn REG_ENTRY_SIZE() -> i64 { 32 }
 // Evidence vector pointer — points to { data_addr: i64, len: i64, cap: i64 }
 static mut CURRENT_EVIDENCE: i64 = 0;
 
-// Inline evidence fast-path hint (effect_id, 0 = disabled)
+// Inline evidence fast-path cache — always synchronized with the top entry
+// of CURRENT_EVIDENCE (or cleared to 0 when empty). Packs all hot dispatch
+// fields into one cache line so leaf tail-resumptive performs bypass evidence
+// vector pointer chasing, ev_remove/ev_insert, and deep_push/deep_pop.
 static mut INLINE_EVIDENCE_ID: i64 = 0;
+static mut INLINE_EV_OPS_ADDR: i64 = 0;
+static mut INLINE_EV_STATE_ADDR: i64 = 0;
+static mut INLINE_EV_FLAGS: i64 = 0;  // bit 0 = is_deep, bit 1 = is_leaf_tr
 
 // Effect registry: growable array of EffectHandlerEntry
 static mut REG_DATA: i64 = 0;  // address of entry array
@@ -140,6 +146,32 @@ fn ev_grow(ev: i64) {
     }
 }
 
+fn refresh_inline_cache(ev: i64) {
+    @unsafe {
+        if ev != CURRENT_EVIDENCE {
+            return;
+        }
+        if ev != 0 {
+            let len: i64 = ev_len(ev);
+            if len > 0 {
+                let top: i64 = len - 1;
+                let effect_id: i64 = ev_read_effect_id(ev, top);
+                let reg_idx: i64 = ev_read_registry_index(ev, top);
+                let state_addr: i64 = ev_read_state_addr(ev, top);
+                INLINE_EVIDENCE_ID = effect_id;
+                INLINE_EV_OPS_ADDR = reg_read_ops_addr(reg_idx);
+                INLINE_EV_STATE_ADDR = state_addr;
+                INLINE_EV_FLAGS = reg_read_flags(reg_idx);
+                return;
+            }
+        }
+        INLINE_EVIDENCE_ID = 0;
+        INLINE_EV_OPS_ADDR = 0;
+        INLINE_EV_STATE_ADDR = 0;
+        INLINE_EV_FLAGS = 0;
+    }
+}
+
 pub fn ev_push(ev: i64, effect_id: i64, reg_idx: i64, state_addr: i64, prompt_addr: i64) {
     let len: i64 = ev_len(ev);
     if len >= ev_cap(ev) {
@@ -147,6 +179,7 @@ pub fn ev_push(ev: i64, effect_id: i64, reg_idx: i64, state_addr: i64, prompt_ad
     }
     ev_write_entry(ev, len, effect_id, reg_idx, state_addr, prompt_addr);
     ev_set_len(ev, len + 1);
+    refresh_inline_cache(ev);
 }
 
 pub fn ev_pop(ev: i64) -> i64 {
@@ -157,6 +190,7 @@ pub fn ev_pop(ev: i64) -> i64 {
     let new_len: i64 = len - 1;
     let reg_idx: i64 = ev_read_registry_index(ev, new_len);
     ev_set_len(ev, new_len);
+    refresh_inline_cache(ev);
     reg_idx
 }
 
@@ -170,6 +204,7 @@ pub fn ev_remove(ev: i64, pos: i64) {
             libc.sys_memmove(alloc.addr_to_ptr(dst), alloc.addr_to_cptr(src), bytes as u64);
         }
         ev_set_len(ev, len - 1);
+        refresh_inline_cache(ev);
     }
 }
 
@@ -187,6 +222,7 @@ pub fn ev_insert(ev: i64, pos: i64, effect_id: i64, reg_idx: i64, state_addr: i6
         }
         ev_write_entry(ev, pos, effect_id, reg_idx, state_addr, prompt_addr);
         ev_set_len(ev, len + 1);
+        refresh_inline_cache(ev);
     }
 }
 
@@ -241,8 +277,12 @@ pub fn reg_read_op_count(idx: i64) -> i64 {
     @unsafe { read_i64(reg_entry_addr(idx) + 16) }
 }
 
-pub fn reg_read_is_deep(idx: i64) -> i64 {
+pub fn reg_read_flags(idx: i64) -> i64 {
     @unsafe { read_i64(reg_entry_addr(idx) + 24) }
+}
+
+pub fn reg_read_is_deep(idx: i64) -> i64 {
+    @unsafe { read_i64(reg_entry_addr(idx) + 24) & 1 }
 }
 
 // Search registry from end (most recently registered first)
@@ -340,7 +380,11 @@ pub fn rt_evidence_current() -> *mut u8 {
 
 #[export_name = "blood_evidence_set_current"]
 pub fn rt_evidence_set_current(ev: *mut u8) {
-    @unsafe { CURRENT_EVIDENCE = alloc.ptr_to_addr(ev); }
+    @unsafe {
+        let ev_addr: i64 = alloc.ptr_to_addr(ev);
+        CURRENT_EVIDENCE = ev_addr;
+        refresh_inline_cache(ev_addr);
+    }
 }
 
 #[export_name = "blood_evidence_push_with_state"]
@@ -369,12 +413,17 @@ pub fn rt_evidence_push_by_index(ev: *mut u8, registry_index: i64, state: *mut u
 
 #[export_name = "blood_evidence_set_inline"]
 pub fn rt_evidence_set_inline(effect_id: i64) {
-    @unsafe { INLINE_EVIDENCE_ID = effect_id; }
+    @unsafe {
+        let _ = effect_id;
+        refresh_inline_cache(CURRENT_EVIDENCE);
+    }
 }
 
 #[export_name = "blood_evidence_clear_inline"]
 pub fn rt_evidence_clear_inline() {
-    @unsafe { INLINE_EVIDENCE_ID = 0; }
+    @unsafe {
+        refresh_inline_cache(CURRENT_EVIDENCE);
+    }
 }
 
 #[export_name = "blood_evidence_pop"]
@@ -438,4 +487,16 @@ pub fn get_current_evidence_addr() -> i64 {
 
 pub fn get_inline_evidence_id() -> i64 {
     @unsafe { INLINE_EVIDENCE_ID }
+}
+
+pub fn get_inline_ops_addr() -> i64 {
+    @unsafe { INLINE_EV_OPS_ADDR }
+}
+
+pub fn get_inline_state_addr() -> i64 {
+    @unsafe { INLINE_EV_STATE_ADDR }
+}
+
+pub fn get_inline_flags() -> i64 {
+    @unsafe { INLINE_EV_FLAGS }
 }
