@@ -26,6 +26,7 @@ mod codegen_body_fn;
 mod mir_escape;
 mod mir_ntr_scope;
 mod mir_liveness;
+mod mir_gen_elision;
 mod hashmap;
 mod type_intern;
 mod codegen_size;
@@ -624,6 +625,12 @@ pub fn generate_function_with_ctx(
         // Compute backward liveness for snapshot filtering at Perform sites.
         ctx.perform_liveness = mir_liveness.compute_liveness(body);
         ctx.perform_liveness_locals = body.locals.len() as u32;
+
+        // Compute forward must-validated reference locals for redundant gen-check elision.
+        let gen_elision = mir_gen_elision.compute_gen_elision(body);
+        ctx.gen_elision_in = gen_elision.validated_in;
+        ctx.gen_elision_locals = gen_elision.num_locals;
+        ctx.gen_elision_addr_taken = gen_elision.addr_taken;
 
         for block_idx in 0usize..body.basic_blocks.len() {
             let block_id = mir_def.BasicBlockId.new(block_idx as u32);

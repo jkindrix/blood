@@ -2776,6 +2776,7 @@ pub fn emit_basic_block(
     // doesn't leave stale state.
     ctx.current_bb = block_id;
     ctx.block_terminated_by_stmt = false;
+    ctx.init_block_validated_refs(block_id);
 
     // Emit statements. When this block is the pop_block of an mprompt NTR
     // scope (sub-task 3f-body), skip the leading `pop_pre_stmt_count`

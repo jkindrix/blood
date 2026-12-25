@@ -848,6 +848,7 @@ pub fn emit_place_addr(
                 let ref_llvm_ty = ctx.get_local_type(place.local);
                 let is_gen_ref = string_eq_str(ref_llvm_ty.as_str(), "{ ptr, i32 }");
                 let is_dyn_gen_ref = string_eq_str(ref_llvm_ty.as_str(), "{ ptr, ptr, i32 }");
+                let can_elide_gen = i == 0 && !place.is_static() && ctx.is_ref_local_validated(place.local);
                 let result = ctx.fresh_temp_cg();
                 if is_gen_ref || is_dyn_gen_ref {
                     // Gen ref: load fat ref, extract ptr (field 0) and gen (last field)
@@ -862,86 +863,93 @@ pub fn emit_place_addr(
                     ctx.write(" ");
                     ctx.write_cgname(&fat_ref);
                     ctx.write(", 0\n");
-                    // Extract generation for validation (last field)
-                    let gen_val = ctx.fresh_temp_cg();
-                    ctx.write("  ");
-                    ctx.write_cgname(&gen_val);
-                    ctx.write(" = extractvalue ");
-                    ctx.write(load_ty);
-                    ctx.write(" ");
-                    ctx.write_cgname(&fat_ref);
-                    ctx.write(", ");
-                    ctx.write(codegen_types.format_u64(gen_field as u64).as_str());
-                    ctx.write("\n");
-                    // gen == 0 means stack-tier ref — skip validation
-                    let is_zero = ctx.fresh_temp_cg();
-                    ctx.emit_icmp_cg2(&is_zero, "eq", "i32", &gen_val, "0");
-                    let skip_lbl = ctx.fresh_label_cg();
-                    let check_lbl = ctx.fresh_label_cg();
-                    ctx.emit_cond_br_cg(&is_zero, &skip_lbl, &check_lbl);
-                    // gen_check: validate generation via registry
-                    ctx.emit_label_cg(&check_lbl);
-                    let addr_i64 = ctx.fresh_temp_cg();
-                    ctx.write("  ");
-                    ctx.write_cgname(&addr_i64);
-                    ctx.write(" = ptrtoint ptr ");
-                    ctx.write_cgname(&result);
-                    ctx.write(" to i64\n");
-                    let valid = ctx.fresh_temp_cg();
-                    ctx.begin_call(Option.Some(&valid), "i32", "@blood_validate_generation");
-                    ctx.call_arg_cg(true, "i64", &addr_i64);
-                    ctx.call_arg_cg(false, "i32", &gen_val);
-                    ctx.end_call();
-                    let is_valid = ctx.fresh_temp_cg();
-                    ctx.emit_icmp_cg2(&is_valid, "ne", "i32", &valid, "0");
-                    let ok_lbl = ctx.fresh_label_cg();
-                    let stale_lbl = ctx.fresh_label_cg();
-                    ctx.emit_cond_br_cg(&is_valid, &ok_lbl, &stale_lbl);
-                    // stale: perform StaleReference effect with continuation for user handlers
-                    ctx.emit_label_cg(&stale_lbl);
-                    let actual_gen = ctx.fresh_temp_cg();
-                    ctx.begin_call(Option.Some(&actual_gen), "i32", "@blood_get_generation");
-                    ctx.call_arg_cg(true, "i64", &addr_i64);
-                    ctx.end_call();
-                    // Pack args into [2 x i64]
-                    let sr_args = ctx.fresh_temp_cg();
-                    ctx.emit_alloca_cg(&sr_args, "[2 x i64]");
-                    let gen_ext = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&gen_ext);
-                    ctx.write(" = zext i32 ");
-                    ctx.write_cgname(&gen_val);
-                    ctx.write(" to i64\n");
-                    ctx.emit_store_cg2("i64", &gen_ext, &sr_args);
-                    let sr_p1 = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&sr_p1);
-                    ctx.write(" = getelementptr i64, ptr ");
-                    ctx.write_cgname(&sr_args);
-                    ctx.write(", i64 1\n");
-                    let act_ext = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&act_ext);
-                    ctx.write(" = zext i32 ");
-                    ctx.write_cgname(&actual_gen);
-                    ctx.write(" to i64\n");
-                    ctx.emit_store_cg2("i64", &act_ext, &sr_p1);
-                    // Route through blood_perform_ntr with is_abort=1: the handler
-                    // for stale-deref must abort (cannot soundly resume past
-                    // reclaimed memory). User handlers installed via PushHandler
-                    // route through mprompt; the default panicking handler hits
-                    // the prompt_addr=0 fallback in rt_perform_ntr.
-                    let sr_result = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&sr_result);
-                    ctx.write(" = call i64 @blood_perform_ntr(i64 4100, i32 0, ptr ");
-                    ctx.write_cgname(&sr_args);
-                    ctx.write(", i64 2, i32 1)\n");
-                    ctx.write("  unreachable\n");
-                    // ok → skip: merge and continue
-                    ctx.emit_label_cg(&ok_lbl);
-                    ctx.emit_br_cg(&skip_lbl);
-                    ctx.emit_label_cg(&skip_lbl);
+                    if can_elide_gen {
+                        ctx.write("    ; gen check elided (dominated by prior validation)\n");
+                    } else {
+                        // Extract generation for validation (last field)
+                        let gen_val = ctx.fresh_temp_cg();
+                        ctx.write("  ");
+                        ctx.write_cgname(&gen_val);
+                        ctx.write(" = extractvalue ");
+                        ctx.write(load_ty);
+                        ctx.write(" ");
+                        ctx.write_cgname(&fat_ref);
+                        ctx.write(", ");
+                        ctx.write(codegen_types.format_u64(gen_field as u64).as_str());
+                        ctx.write("\n");
+                        // gen == 0 means stack-tier ref — skip validation
+                        let is_zero = ctx.fresh_temp_cg();
+                        ctx.emit_icmp_cg2(&is_zero, "eq", "i32", &gen_val, "0");
+                        let skip_lbl = ctx.fresh_label_cg();
+                        let check_lbl = ctx.fresh_label_cg();
+                        ctx.emit_cond_br_cg(&is_zero, &skip_lbl, &check_lbl);
+                        // gen_check: validate generation via registry
+                        ctx.emit_label_cg(&check_lbl);
+                        let addr_i64 = ctx.fresh_temp_cg();
+                        ctx.write("  ");
+                        ctx.write_cgname(&addr_i64);
+                        ctx.write(" = ptrtoint ptr ");
+                        ctx.write_cgname(&result);
+                        ctx.write(" to i64\n");
+                        let valid = ctx.fresh_temp_cg();
+                        ctx.begin_call(Option.Some(&valid), "i32", "@blood_validate_generation");
+                        ctx.call_arg_cg(true, "i64", &addr_i64);
+                        ctx.call_arg_cg(false, "i32", &gen_val);
+                        ctx.end_call();
+                        let is_valid = ctx.fresh_temp_cg();
+                        ctx.emit_icmp_cg2(&is_valid, "ne", "i32", &valid, "0");
+                        let ok_lbl = ctx.fresh_label_cg();
+                        let stale_lbl = ctx.fresh_label_cg();
+                        ctx.emit_cond_br_cg(&is_valid, &ok_lbl, &stale_lbl);
+                        // stale: perform StaleReference effect with continuation for user handlers
+                        ctx.emit_label_cg(&stale_lbl);
+                        let actual_gen = ctx.fresh_temp_cg();
+                        ctx.begin_call(Option.Some(&actual_gen), "i32", "@blood_get_generation");
+                        ctx.call_arg_cg(true, "i64", &addr_i64);
+                        ctx.end_call();
+                        // Pack args into [2 x i64]
+                        let sr_args = ctx.fresh_temp_cg();
+                        ctx.emit_alloca_cg(&sr_args, "[2 x i64]");
+                        let gen_ext = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&gen_ext);
+                        ctx.write(" = zext i32 ");
+                        ctx.write_cgname(&gen_val);
+                        ctx.write(" to i64\n");
+                        ctx.emit_store_cg2("i64", &gen_ext, &sr_args);
+                        let sr_p1 = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&sr_p1);
+                        ctx.write(" = getelementptr i64, ptr ");
+                        ctx.write_cgname(&sr_args);
+                        ctx.write(", i64 1\n");
+                        let act_ext = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&act_ext);
+                        ctx.write(" = zext i32 ");
+                        ctx.write_cgname(&actual_gen);
+                        ctx.write(" to i64\n");
+                        ctx.emit_store_cg2("i64", &act_ext, &sr_p1);
+                        // Route through blood_perform_ntr with is_abort=1: the handler
+                        // for stale-deref must abort (cannot soundly resume past
+                        // reclaimed memory). User handlers installed via PushHandler
+                        // route through mprompt; the default panicking handler hits
+                        // the prompt_addr=0 fallback in rt_perform_ntr.
+                        let sr_result = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&sr_result);
+                        ctx.write(" = call i64 @blood_perform_ntr(i64 4100, i32 0, ptr ");
+                        ctx.write_cgname(&sr_args);
+                        ctx.write(", i64 2, i32 1)\n");
+                        ctx.write("  unreachable\n");
+                        // ok → skip: merge and continue
+                        ctx.emit_label_cg(&ok_lbl);
+                        ctx.emit_br_cg(&skip_lbl);
+                        ctx.emit_label_cg(&skip_lbl);
+                        if i == 0 && !place.is_static() {
+                            ctx.mark_ref_local_validated(place.local);
+                        }
+                    }
                 } else if string_eq_str(ref_llvm_ty.as_str(), "{ ptr, i64 }") {
                     // Packed gen fat pointer (&str, &[T]): gen in upper 32 bits of i64.
                     let fat = ctx.fresh_temp_cg();
@@ -951,88 +959,95 @@ pub fn emit_place_addr(
                     ctx.write(" = extractvalue { ptr, i64 } ");
                     ctx.write_cgname(&fat);
                     ctx.write(", 0\n");
-                    // Extract packed gen: upper 32 bits of field 1
-                    let len_field = ctx.fresh_temp_cg();
-                    ctx.write("  ");
-                    ctx.write_cgname(&len_field);
-                    ctx.write(" = extractvalue { ptr, i64 } ");
-                    ctx.write_cgname(&fat);
-                    ctx.write(", 1\n");
-                    let shifted = ctx.fresh_temp_cg();
-                    ctx.write("  ");
-                    ctx.write_cgname(&shifted);
-                    ctx.write(" = lshr i64 ");
-                    ctx.write_cgname(&len_field);
-                    ctx.write(", 32\n");
-                    let pg = ctx.fresh_temp_cg();
-                    ctx.write("  ");
-                    ctx.write_cgname(&pg);
-                    ctx.write(" = trunc i64 ");
-                    ctx.write_cgname(&shifted);
-                    ctx.write(" to i32\n");
-                    // Validate if gen != 0
-                    let pz = ctx.fresh_temp_cg();
-                    ctx.emit_icmp_cg2(&pz, "eq", "i32", &pg, "0");
-                    let pskip = ctx.fresh_label_cg();
-                    let pchk = ctx.fresh_label_cg();
-                    ctx.emit_cond_br_cg(&pz, &pskip, &pchk);
-                    ctx.emit_label_cg(&pchk);
-                    let paddr = ctx.fresh_temp_cg();
-                    ctx.write("  ");
-                    ctx.write_cgname(&paddr);
-                    ctx.write(" = ptrtoint ptr ");
-                    ctx.write_cgname(&result);
-                    ctx.write(" to i64\n");
-                    let pvalid = ctx.fresh_temp_cg();
-                    ctx.begin_call(Option.Some(&pvalid), "i32", "@blood_validate_generation");
-                    ctx.call_arg_cg(true, "i64", &paddr);
-                    ctx.call_arg_cg(false, "i32", &pg);
-                    ctx.end_call();
-                    let pok_cmp = ctx.fresh_temp_cg();
-                    ctx.emit_icmp_cg2(&pok_cmp, "ne", "i32", &pvalid, "0");
-                    let pok = ctx.fresh_label_cg();
-                    let pstale = ctx.fresh_label_cg();
-                    ctx.emit_cond_br_cg(&pok_cmp, &pok, &pstale);
-                    ctx.emit_label_cg(&pstale);
-                    // Stale path: perform StaleReference
-                    let pactual = ctx.fresh_temp_cg();
-                    ctx.begin_call(Option.Some(&pactual), "i32", "@blood_get_generation");
-                    ctx.call_arg_cg(true, "i64", &paddr);
-                    ctx.end_call();
-                    let psr_args = ctx.fresh_temp_cg();
-                    ctx.emit_alloca_cg(&psr_args, "[2 x i64]");
-                    let pge = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&pge);
-                    ctx.write(" = zext i32 ");
-                    ctx.write_cgname(&pg);
-                    ctx.write(" to i64\n");
-                    ctx.emit_store_cg2("i64", &pge, &psr_args);
-                    let psr_p1 = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&psr_p1);
-                    ctx.write(" = getelementptr i64, ptr ");
-                    ctx.write_cgname(&psr_args);
-                    ctx.write(", i64 1\n");
-                    let pae = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&pae);
-                    ctx.write(" = zext i32 ");
-                    ctx.write_cgname(&pactual);
-                    ctx.write(" to i64\n");
-                    ctx.emit_store_cg2("i64", &pae, &psr_p1);
-                    // Route through blood_perform_ntr with is_abort=1 (see fat
-                    // { ptr, i32 } branch above for rationale).
-                    let psr_ret = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&psr_ret);
-                    ctx.write(" = call i64 @blood_perform_ntr(i64 4100, i32 0, ptr ");
-                    ctx.write_cgname(&psr_args);
-                    ctx.write(", i64 2, i32 1)\n");
-                    ctx.write("  unreachable\n");
-                    ctx.emit_label_cg(&pok);
-                    ctx.emit_br_cg(&pskip);
-                    ctx.emit_label_cg(&pskip);
+                    if can_elide_gen {
+                        ctx.write("    ; packed gen check elided (dominated by prior validation)\n");
+                    } else {
+                        // Extract packed gen: upper 32 bits of field 1
+                        let len_field = ctx.fresh_temp_cg();
+                        ctx.write("  ");
+                        ctx.write_cgname(&len_field);
+                        ctx.write(" = extractvalue { ptr, i64 } ");
+                        ctx.write_cgname(&fat);
+                        ctx.write(", 1\n");
+                        let shifted = ctx.fresh_temp_cg();
+                        ctx.write("  ");
+                        ctx.write_cgname(&shifted);
+                        ctx.write(" = lshr i64 ");
+                        ctx.write_cgname(&len_field);
+                        ctx.write(", 32\n");
+                        let pg = ctx.fresh_temp_cg();
+                        ctx.write("  ");
+                        ctx.write_cgname(&pg);
+                        ctx.write(" = trunc i64 ");
+                        ctx.write_cgname(&shifted);
+                        ctx.write(" to i32\n");
+                        // Validate if gen != 0
+                        let pz = ctx.fresh_temp_cg();
+                        ctx.emit_icmp_cg2(&pz, "eq", "i32", &pg, "0");
+                        let pskip = ctx.fresh_label_cg();
+                        let pchk = ctx.fresh_label_cg();
+                        ctx.emit_cond_br_cg(&pz, &pskip, &pchk);
+                        ctx.emit_label_cg(&pchk);
+                        let paddr = ctx.fresh_temp_cg();
+                        ctx.write("  ");
+                        ctx.write_cgname(&paddr);
+                        ctx.write(" = ptrtoint ptr ");
+                        ctx.write_cgname(&result);
+                        ctx.write(" to i64\n");
+                        let pvalid = ctx.fresh_temp_cg();
+                        ctx.begin_call(Option.Some(&pvalid), "i32", "@blood_validate_generation");
+                        ctx.call_arg_cg(true, "i64", &paddr);
+                        ctx.call_arg_cg(false, "i32", &pg);
+                        ctx.end_call();
+                        let pok_cmp = ctx.fresh_temp_cg();
+                        ctx.emit_icmp_cg2(&pok_cmp, "ne", "i32", &pvalid, "0");
+                        let pok = ctx.fresh_label_cg();
+                        let pstale = ctx.fresh_label_cg();
+                        ctx.emit_cond_br_cg(&pok_cmp, &pok, &pstale);
+                        ctx.emit_label_cg(&pstale);
+                        // Stale path: perform StaleReference
+                        let pactual = ctx.fresh_temp_cg();
+                        ctx.begin_call(Option.Some(&pactual), "i32", "@blood_get_generation");
+                        ctx.call_arg_cg(true, "i64", &paddr);
+                        ctx.end_call();
+                        let psr_args = ctx.fresh_temp_cg();
+                        ctx.emit_alloca_cg(&psr_args, "[2 x i64]");
+                        let pge = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&pge);
+                        ctx.write(" = zext i32 ");
+                        ctx.write_cgname(&pg);
+                        ctx.write(" to i64\n");
+                        ctx.emit_store_cg2("i64", &pge, &psr_args);
+                        let psr_p1 = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&psr_p1);
+                        ctx.write(" = getelementptr i64, ptr ");
+                        ctx.write_cgname(&psr_args);
+                        ctx.write(", i64 1\n");
+                        let pae = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&pae);
+                        ctx.write(" = zext i32 ");
+                        ctx.write_cgname(&pactual);
+                        ctx.write(" to i64\n");
+                        ctx.emit_store_cg2("i64", &pae, &psr_p1);
+                        // Route through blood_perform_ntr with is_abort=1 (see fat
+                        // { ptr, i32 } branch above for rationale).
+                        let psr_ret = ctx.fresh_temp_cg();
+                        ctx.write_indent();
+                        ctx.write_cgname(&psr_ret);
+                        ctx.write(" = call i64 @blood_perform_ntr(i64 4100, i32 0, ptr ");
+                        ctx.write_cgname(&psr_args);
+                        ctx.write(", i64 2, i32 1)\n");
+                        ctx.write("  unreachable\n");
+                        ctx.emit_label_cg(&pok);
+                        ctx.emit_br_cg(&pskip);
+                        ctx.emit_label_cg(&pskip);
+                        if i == 0 && !place.is_static() {
+                            ctx.mark_ref_local_validated(place.local);
+                        }
+                    }
                 } else {
                     // Thin pointer: load as ptr, no gen check
                     ctx.emit_load_cg2(&result, "ptr", &current);

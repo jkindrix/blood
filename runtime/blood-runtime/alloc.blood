@@ -133,10 +133,14 @@ fn region_lookup_gen(addr: i64) -> i32 {
 // Generation tracking — open-addressing hash table keyed on address
 // ============================================================================
 //
-// Parallel arrays: ADDRS[i] = address (0 = empty, 1 = tombstone),
-// GENS[i] = generation, SIZES[i] = allocation size,
-// SOURCES[i] = allocation source (0 = calloc/heap, 1 = region).
-// Hash: Fibonacci hashing (addr * golden ratio constant) >> shift.
+// Cache-line-packed 16-byte entries in HT_ENTRIES:
+//   [offset +0: addr: i64 (0 = empty, 1 = tombstone)]
+//   [offset +8: gen: i32]
+//   [offset +12: source: i32 (0 = calloc/heap, 1 = region, 2 = lazy String/Vec)]
+// Separate cold array HT_SIZES[i] = allocation size (only read by realloc).
+// Hash: True Fibonacci hashing ((addr * golden_ratio) >> HT_SHIFT) so high
+// bits select the bucket instead of low bits (which are always 0 for aligned
+// heap pointers).
 // Probe: linear. Resize at 75% load (count including tombstones).
 
 static mut NEXT_GENERATION: i32 = 1;
@@ -154,11 +158,10 @@ pub fn next_gen() -> i32 {
     }
 }
 
-static mut HT_ADDRS: *mut u8 = @unsafe { 0 as *mut u8 };
-static mut HT_GENS: *mut u8 = @unsafe { 0 as *mut u8 };
+static mut HT_ENTRIES: *mut u8 = @unsafe { 0 as *mut u8 };
 static mut HT_SIZES: *mut u8 = @unsafe { 0 as *mut u8 };
-static mut HT_SOURCES: *mut u8 = @unsafe { 0 as *mut u8 };
 static mut HT_CAP: i64 = 0;
+static mut HT_SHIFT: u64 = 52;     // 64 - log2(HT_CAP); initial cap 4096 = 2^12 => 52
 static mut HT_COUNT: i64 = 0;      // live + tombstone entries (for load factor)
 static mut HT_LIVE: i64 = 0;       // live entries only
 static mut HT_INIT: i32 = 0;
@@ -171,25 +174,25 @@ fn is_live(a: i64) -> bool { a > 1 }
 
 fn ht_read_addr(idx: i64) -> i64 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ADDRS) + idx * 8);
+        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ENTRIES) + idx * 16);
         ptr_read_i64(p)
     }
 }
 fn ht_write_addr(idx: i64, val: i64) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ADDRS) + idx * 8);
+        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ENTRIES) + idx * 16);
         ptr_write_i64(p, val);
     }
 }
 fn ht_read_gen(idx: i64) -> i32 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_GENS) + idx * 4);
+        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ENTRIES) + idx * 16 + 8);
         ptr_read_i32(p)
     }
 }
 fn ht_write_gen(idx: i64, val: i32) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_GENS) + idx * 4);
+        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ENTRIES) + idx * 16 + 8);
         ptr_write_i32(p, val);
     }
 }
@@ -207,23 +210,26 @@ fn ht_write_size(idx: i64, val: i64) {
 }
 fn ht_read_source(idx: i64) -> i32 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_SOURCES) + idx * 4);
+        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ENTRIES) + idx * 16 + 12);
         ptr_read_i32(p)
     }
 }
 fn ht_write_source(idx: i64, val: i32) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_SOURCES) + idx * 4);
+        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ENTRIES) + idx * 16 + 12);
         ptr_write_i32(p, val);
     }
 }
 
 fn ht_hash(addr: i64, cap: i64) -> i64 {
-    // Fibonacci hashing: multiply by golden ratio constant, take high bits
+    // True Fibonacci hashing: multiply by golden ratio constant (2^64 / phi)
+    // and extract the HIGH log2(cap) bits via right-shift by HT_SHIFT.
+    // Using low bits instead left the bottom 4-5 bits permanently zero for
+    // 16/32-byte aligned calloc addresses, wasting >93% of primary buckets.
     @unsafe {
+        let _ = cap;
         let h: u64 = (addr as u64) * (11400714819323198485 as u64);
-        // cap is a power of two, so & (cap-1) is a fast modulo
-        (h as i64) & (cap - 1)
+        (h >> HT_SHIFT) as i64
     }
 }
 
@@ -231,11 +237,10 @@ fn ensure_registry() {
     @unsafe {
         if HT_INIT == 0 {
             HT_CAP = 4096;
-            HT_ADDRS = libc.sys_calloc(4096, 8);
-            HT_GENS = libc.sys_calloc(4096, 4);
+            HT_SHIFT = 52;
+            HT_ENTRIES = libc.sys_calloc(4096, 16);
             HT_SIZES = libc.sys_calloc(4096, 8);
-            HT_SOURCES = libc.sys_calloc(4096, 4);
-            if ptr_to_addr(HT_ADDRS) == 0 {
+            if ptr_to_addr(HT_ENTRIES) == 0 {
                 rt_panic.rt_panic("alloc: failed to allocate generation registry");
             }
             HT_INIT = 1;
@@ -294,36 +299,34 @@ fn ht_find_insert(addr: i64) -> i64 {
 fn ht_grow() {
     @unsafe {
         let old_cap: i64 = HT_CAP;
-        let old_addrs: *mut u8 = HT_ADDRS;
-        let old_gens: *mut u8 = HT_GENS;
+        let old_entries: *mut u8 = HT_ENTRIES;
         let old_sizes: *mut u8 = HT_SIZES;
-        let old_sources: *mut u8 = HT_SOURCES;
 
         let new_cap: i64 = old_cap * 2;
         HT_CAP = new_cap;
-        HT_ADDRS = libc.sys_calloc(new_cap, 8);
-        HT_GENS = libc.sys_calloc(new_cap, 4);
-        HT_SIZES = libc.sys_calloc(new_cap, 8);
-        HT_SOURCES = libc.sys_calloc(new_cap, 4);
+        if HT_SHIFT > 0 {
+            HT_SHIFT = HT_SHIFT - 1;
+        }
+        HT_ENTRIES = libc.sys_calloc(new_cap as u64, 16);
+        HT_SIZES = libc.sys_calloc(new_cap as u64, 8);
         HT_COUNT = 0;
         HT_LIVE = 0;
 
-        if ptr_to_addr(HT_ADDRS) == 0 {
+        if ptr_to_addr(HT_ENTRIES) == 0 {
             rt_panic.rt_panic("alloc: failed to grow generation registry");
         }
 
         // Rehash live entries from old table
+        let old_entries_addr: i64 = ptr_to_addr(old_entries);
+        let old_sizes_addr: i64 = ptr_to_addr(old_sizes);
         let mut i: i64 = 0;
         while i < old_cap {
-            let old_p: *mut u8 = addr_to_ptr(ptr_to_addr(old_addrs) + i * 8);
-            let a: i64 = ptr_read_i64(old_p);
+            let slot_base: i64 = old_entries_addr + i * 16;
+            let a: i64 = ptr_read_i64(addr_to_ptr(slot_base));
             if is_live(a) {
-                let gp: *mut u8 = addr_to_ptr(ptr_to_addr(old_gens) + i * 4);
-                let g: i32 = ptr_read_i32(gp);
-                let sp: *mut u8 = addr_to_ptr(ptr_to_addr(old_sizes) + i * 8);
-                let s: i64 = ptr_read_i64(sp);
-                let srcp: *mut u8 = addr_to_ptr(ptr_to_addr(old_sources) + i * 4);
-                let src: i32 = ptr_read_i32(srcp);
+                let g: i32 = ptr_read_i32(addr_to_ptr(slot_base + 8));
+                let src: i32 = ptr_read_i32(addr_to_ptr(slot_base + 12));
+                let s: i64 = ptr_read_i64(addr_to_ptr(old_sizes_addr + i * 8));
 
                 let idx: i64 = ht_find_insert(a);
                 ht_write_addr(idx, a);
@@ -337,10 +340,8 @@ fn ht_grow() {
         }
 
         // Free old arrays via direct libc free (safe — no re-entrancy).
-        libc.sys_free(old_addrs);
-        libc.sys_free(old_gens);
+        libc.sys_free(old_entries);
         libc.sys_free(old_sizes);
-        libc.sys_free(old_sources);
     }
 }
 
@@ -674,24 +675,39 @@ pub fn rt_blood_realloc(old_addr: i64, new_size: i64) -> i64 {
     }
 }
 
-// Free with size hint
-#[export_name = "blood_free"]
-pub fn rt_blood_free(addr: i64, size: i64) {
+// Helper: invalidate generation at an already-located hash table slot.
+fn ht_invalidate_slot(idx: i64) {
     @unsafe {
-        if ALLOC_BYPASS_TRACKING != 0 {
-            if addr > 1 { libc.sys_free(addr_to_ptr(addr)); }
-            return;
-        }
-        let heap: bool = is_heap_allocated(addr);
-        rt_blood_unregister_allocation(addr);
-        if heap {
-            libc.sys_free(addr_to_ptr(addr));
+        let g: i32 = ht_read_gen(idx);
+        if g == 0x7FFFFFFE || g == 0x7FFFFFFF {
+            rt_panic.rt_panic("blood_unregister_allocation: attempt to free frozen or persistent allocation (compiler bug: incorrect drop)");
         } else {
+            ht_write_gen(idx, g + 1);
         }
     }
 }
 
-// Free without size hint
+// Free with size hint (single ht_find lookup instead of two)
+#[export_name = "blood_free"]
+pub fn rt_blood_free(addr: i64, size: i64) {
+    @unsafe {
+        let _ = size;
+        if ALLOC_BYPASS_TRACKING != 0 {
+            if addr > 1 { libc.sys_free(addr_to_ptr(addr)); }
+            return;
+        }
+        let idx: i64 = ht_find(addr);
+        if idx >= 0 {
+            let heap: bool = ht_read_source(idx) == 0;
+            ht_invalidate_slot(idx);
+            if heap {
+                libc.sys_free(addr_to_ptr(addr));
+            }
+        }
+    }
+}
+
+// Free without size hint (single ht_find lookup instead of two)
 #[export_name = "blood_free_simple"]
 pub fn rt_blood_free_simple(addr: i64) {
     @unsafe {
@@ -707,7 +723,7 @@ pub fn rt_blood_free_simple(addr: i64) {
             if src == 0 || src == 2 {
                 // Heap-allocated (source=0) or lazy-registered String buffer (source=2):
                 // safe to __libc_free — invalidate gen and free.
-                rt_blood_unregister_allocation(addr);
+                ht_invalidate_slot(reg_idx);
                 libc.sys_free(addr_to_ptr(addr));
             } else {
                 // Region-allocated (source=1): skip free, region handles it
@@ -755,20 +771,34 @@ pub fn rt_blood_persistent_decrement(slot_id: i64) {
 }
 
 /// Copies a value to persistent (Tier 3) memory and registers it.
-/// Generation set to PERSISTENT_MARKER (0xFFFFFFFF) — never stale.
+/// Generation set to PERSISTENT_MARKER (0x7FFFFFFF) — never stale.
 #[export_name = "blood_persist"]
 pub fn rt_blood_persist(src: *mut u8, size: i64) -> *mut u8 {
     @unsafe {
         let dst: *mut u8 = libc.sys_calloc(1, size as u64);
-        if ptr_to_addr(dst) == 0 {
+        let addr: i64 = ptr_to_addr(dst);
+        if addr == 0 {
             rt_panic.rt_panic("blood_persist: out of memory");
         }
         libc.sys_memmove(dst, src as *const u8, size as u64);
-        let addr: i64 = ptr_to_addr(dst);
-        rt_blood_register_allocation(addr, size);
-        // Override gen to PERSISTENT_MARKER via hash table
-        let idx: i64 = ht_find(addr);
-        if idx >= 0 { ht_write_gen(idx, 0x7FFFFFFF); }
+        if ALLOC_BYPASS_TRACKING == 0 {
+            ensure_registry();
+            if HT_COUNT * 4 >= HT_CAP * 3 {
+                ht_grow();
+            }
+            let idx: i64 = ht_find_insert(addr);
+            if idx >= 0 {
+                let was_empty: bool = !is_live(ht_read_addr(idx));
+                ht_write_addr(idx, addr);
+                ht_write_gen(idx, 0x7FFFFFFF);
+                ht_write_size(idx, size);
+                ht_write_source(idx, 0);
+                if was_empty {
+                    HT_COUNT = HT_COUNT + 1;
+                }
+                HT_LIVE = HT_LIVE + 1;
+            }
+        }
         dst
     }
 }

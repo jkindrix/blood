@@ -1,0 +1,90 @@
+// Test: generational reference check elision soundness + warm region_reset
+// Verifies:
+//   1. Repeated dominated derefs through &mut Struct in a loop compute exact results.
+//   2. Reassigning a reference local invalidates any prior validation proof.
+//   3. Address-taken reference locals (&mut r) are excluded from elision.
+//   4. Region reset re-zeroes reused memory cleanly across warm & large resets.
+// EXPECT: 300
+// EXPECT: 99
+// EXPECT: 77
+// EXPECT: 0
+
+struct Counter3 {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+fn step_mut(p: &mut Counter3) {
+    // Multiple derefs of `p` in the same basic block (only first validates)
+    p.a = p.a + 1;
+    p.b = p.b + 2;
+    p.c = p.c + 3;
+}
+
+fn retarget(slot: &mut &i32, next: &i32) {
+    *slot = next;
+}
+
+fn main() -> i32 {
+    // 1. Dominated repeated derefs in a loop
+    let sum: i32 = region {
+        let mut c: Counter3 = Counter3 { a: 0, b: 0, c: 0 };
+        let mut i: i32 = 0;
+        while i < 50 {
+            step_mut(&mut c);
+            i = i + 1;
+        }
+        let r: &Counter3 = &c;
+        // Repeated immutable derefs across straight-line and conditional CFG
+        let base: i32 = r.a + r.b + r.c;
+        if r.a == 50 {
+            base
+        } else {
+            0
+        }
+    };
+    println_int(sum);
+
+    // 2. Direct reassignment of a ref local invalidates prior validation
+    let reass: i32 = region {
+        let x: i32 = 11;
+        let y: i32 = 99;
+        let mut r: &i32 = &x;
+        let first: i32 = *r;
+        r = &y;
+        let second: i32 = *r;
+        if first != 11 { return 1; }
+        second
+    };
+    println_int(reass);
+
+    // 3. Address-taken ref local (&mut r) must not use stale elision state
+    let indirect: i32 = region {
+        let x: i32 = 12;
+        let y: i32 = 77;
+        let mut r: &i32 = &x;
+        let first: i32 = *r;
+        retarget(&mut r, &y);
+        let second: i32 = *r;
+        if first != 12 { return 2; }
+        second
+    };
+    println_int(indirect);
+
+    // 4. Warm region_reset must still return zero-initialized bytes
+    let rid: u64 = region_create(1048576, 1073741824);
+    let p1: u64 = region_alloc(rid, 64, 8);
+    ptr_write_u64(p1, 123456789);
+    region_reset(rid);
+    let p2: u64 = region_alloc(rid, 64, 8);
+    let z: u64 = ptr_read_u64(p2);
+    region_destroy(rid);
+    println_u64(z);
+
+    if sum != 300 { return 3; }
+    if reass != 99 { return 4; }
+    if indirect != 77 { return 5; }
+    if z != 0 { return 6; }
+    0
+}

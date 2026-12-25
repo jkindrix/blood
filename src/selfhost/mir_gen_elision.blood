@@ -1,0 +1,531 @@
+// Forward must-analysis for redundant generational reference check elision.
+//
+// Computes `validated_in[bb * num_locals + local]`: true iff local `L` has
+// already had its generation validated on EVERY path reaching block `bb`, with
+// no intervening operation that could modify `L` or invalidate any allocation's
+// generation counter (Call, Perform, Resume, Drop, StorageDead, RegionExit,
+// or handler push/pop/clause).
+//
+// Soundness:
+// 1. Address-taken locals (any target of Rvalue.Ref or Rvalue.AddressOf) are
+//    excluded from elision so indirect writes through `&mut ref_local` can
+//    never introduce an unvalidated reference.
+// 2. Only first-level derefs (projection[0] == PlaceElem.Deref on a non-static
+//    local) are tracked and elided.
+// 3. Monotonicity of Blood's generation counters guarantees that between a
+//    dominating validation and a dominated deref with no intervening
+//    free/region_exit/call/effect/reassignment, the allocation's generation
+//    cannot change.
+
+module blood.mir_gen_elision;
+
+mod mir_body;
+mod mir_def;
+mod mir_types;
+mod mir_stmt;
+mod mir_term;
+
+/// Result of generational check elision analysis for a MIR function body.
+pub struct GenElisionResult {
+    /// Flat grid: validated_in[bb_idx * num_locals + local_idx].
+    /// Empty if the body contains no Deref projections.
+    pub validated_in: Vec<bool>,
+    /// Number of locals (stride of validated_in).
+    pub num_locals: u32,
+    /// Per-local flag: true if local's address is taken via Ref/AddressOf.
+    /// Address-taken locals are never elided (alias soundness).
+    pub addr_taken: Vec<bool>,
+}
+
+impl GenElisionResult {
+    pub fn empty() -> GenElisionResult {
+        GenElisionResult {
+            validated_in: Vec.new(),
+            num_locals: 0,
+            addr_taken: Vec.new(),
+        }
+    }
+}
+
+/// Computes forward must-validated reference locals at each basic block entry.
+pub fn compute_gen_elision(body: &mir_body.MirBody) -> GenElisionResult {
+    let num_locals: usize = body.locals.len();
+    let num_blocks: usize = body.basic_blocks.len();
+    if num_blocks == 0 || num_locals == 0 {
+        return GenElisionResult.empty();
+    }
+
+    // Quick scan: check whether any Deref projection exists AND collect
+    // address-taken locals in a single pass.
+    let mut has_deref: bool = false;
+    let mut addr_taken: Vec<bool> = Vec.with_capacity(num_locals);
+    for li in 0usize..num_locals {
+        addr_taken.push(false);
+    }
+
+    for bi in 0usize..num_blocks {
+        let block: &mir_body.BasicBlockData = &body.basic_blocks[bi];
+        for si in 0usize..block.statements.len() {
+            let stmt = &block.statements[si];
+            if stmt_has_deref(stmt) {
+                has_deref = true;
+            }
+            mark_stmt_addr_taken(stmt, &mut addr_taken);
+        }
+        match &block.terminator {
+            &Option.Some(ref term) => {
+                if term_has_deref(term) {
+                    has_deref = true;
+                }
+            }
+            &Option.None => {}
+        }
+    }
+
+    if !has_deref {
+        return GenElisionResult.empty();
+    }
+
+    // Build predecessor lists for each block.
+    let mut preds: Vec<Vec<usize>> = Vec.with_capacity(num_blocks);
+    for bi in 0usize..num_blocks {
+        preds.push(Vec.new());
+    }
+    for bi in 0usize..num_blocks {
+        let block: &mir_body.BasicBlockData = &body.basic_blocks[bi];
+        match &block.terminator {
+            &Option.Some(ref term) => {
+                let succs: Vec<mir_def.BasicBlockId> = term.successors();
+                for si in 0usize..succs.len() {
+                    let s_idx: usize = succs[si].as_usize();
+                    if s_idx < num_blocks {
+                        preds[s_idx].push(bi);
+                    }
+                }
+            }
+            &Option.None => {}
+        }
+    }
+
+    let grid_size: usize = num_blocks * num_locals;
+    let mut val_in: Vec<bool> = Vec.with_capacity(grid_size);
+    let mut val_out: Vec<bool> = Vec.with_capacity(grid_size);
+    // Must-analysis lattice: Top = true (all validated), Bottom = false.
+    // Entry block starts at Bottom (false); non-entry blocks start at Top
+    // (true) for val_out so back-edges don't spuriously kill loop-invariant
+    // validated refs before the first iteration computes their true out-set.
+    for bi in 0usize..num_blocks {
+        for li in 0usize..num_locals {
+            val_in.push(false);
+            if bi == 0 {
+                val_out.push(false);
+            } else {
+                val_out.push(!addr_taken[li]);
+            }
+        }
+    }
+
+    let rpo: Vec<mir_def.BasicBlockId> = body.reverse_postorder();
+    let mut visited_rpo: Vec<bool> = Vec.with_capacity(num_blocks);
+    for bi in 0usize..num_blocks {
+        visited_rpo.push(false);
+    }
+    for ri in 0usize..rpo.len() {
+        let idx = rpo[ri].as_usize();
+        if idx < num_blocks {
+            visited_rpo[idx] = true;
+        }
+    }
+
+    let mut changed: bool = true;
+    let mut iteration: u32 = 0;
+    while changed && iteration < 64 {
+        changed = false;
+        iteration += 1;
+
+        for ri in 0usize..rpo.len() {
+            let bb_idx: usize = rpo[ri].as_usize();
+            let row: usize = bb_idx * num_locals;
+
+            // 1. Meet: val_in[bb] = intersection of val_out[p] for all reachable preds p.
+            let mut cur: Vec<bool> = Vec.with_capacity(num_locals);
+            if bb_idx == 0 {
+                for li in 0usize..num_locals {
+                    cur.push(false);
+                }
+            } else {
+                let p_list = &preds[bb_idx];
+                let mut any_pred = false;
+                for li in 0usize..num_locals {
+                    cur.push(true);
+                }
+                for pi in 0usize..p_list.len() {
+                    let p_idx = p_list[pi];
+                    if p_idx < num_blocks && visited_rpo[p_idx] {
+                        any_pred = true;
+                        let p_row = p_idx * num_locals;
+                        for li in 0usize..num_locals {
+                            if !val_out[p_row + li] {
+                                cur[li] = false;
+                            }
+                        }
+                    }
+                }
+                if !any_pred {
+                    for li in 0usize..num_locals {
+                        cur[li] = false;
+                    }
+                }
+            }
+
+            // Record updated val_in
+            for li in 0usize..num_locals {
+                val_in[row + li] = cur[li];
+            }
+
+            // 2. Transfer through statements in forward order (matching codegen order)
+            let block: &mir_body.BasicBlockData = &body.basic_blocks[bb_idx];
+            for si in 0usize..block.statements.len() {
+                apply_stmt_transfer(&block.statements[si], &addr_taken, &mut cur);
+            }
+
+            // 3. Transfer through terminator
+            match &block.terminator {
+                &Option.Some(ref term) => {
+                    apply_term_transfer(term, &addr_taken, &mut cur);
+                }
+                &Option.None => {}
+            }
+
+            // 4. Check for change in val_out
+            for li in 0usize..num_locals {
+                if cur[li] != val_out[row + li] {
+                    val_out[row + li] = cur[li];
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    GenElisionResult {
+        validated_in: val_in,
+        num_locals: num_locals as u32,
+        addr_taken: addr_taken,
+    }
+}
+
+fn place_has_first_deref(place: &mir_types.Place) -> bool {
+    if place.is_static() || place.projection.len() == 0 {
+        return false;
+    }
+    match &place.projection[0] {
+        &mir_types.PlaceElem.Deref => true,
+        &mir_types.PlaceElem.Field(_) => false,
+        &mir_types.PlaceElem.Index(_) => false,
+        &mir_types.PlaceElem.ConstantIndex { offset: _, min_length: _, from_end: _ } => false,
+        &mir_types.PlaceElem.Subslice { from: _, to: _, from_end: _ } => false,
+        &mir_types.PlaceElem.Downcast(_) => false,
+    }
+}
+
+fn gen_place_deref(place: &mir_types.Place, addr_taken: &Vec<bool>, cur: &mut Vec<bool>) {
+    if place_has_first_deref(place) {
+        let idx = place.local.as_usize();
+        if idx < cur.len() && idx < addr_taken.len() && !addr_taken[idx] {
+            cur[idx] = true;
+        }
+    }
+}
+
+fn gen_operand_deref(op: &mir_types.Operand, addr_taken: &Vec<bool>, cur: &mut Vec<bool>) {
+    match op {
+        &mir_types.Operand.Copy(ref place) => gen_place_deref(place, addr_taken, cur),
+        &mir_types.Operand.Move(ref place) => gen_place_deref(place, addr_taken, cur),
+        &mir_types.Operand.Constant(_) => {}
+    }
+}
+
+fn gen_rvalue_deref(rvalue: &mir_types.Rvalue, addr_taken: &Vec<bool>, cur: &mut Vec<bool>) {
+    match rvalue {
+        &mir_types.Rvalue.Use(ref op) => gen_operand_deref(op, addr_taken, cur),
+        &mir_types.Rvalue.Ref { ref place, mutable: _ } => gen_place_deref(place, addr_taken, cur),
+        &mir_types.Rvalue.AddressOf { ref place, mutable: _ } => gen_place_deref(place, addr_taken, cur),
+        &mir_types.Rvalue.BinaryOp { operator: _, ref left, ref right } => {
+            gen_operand_deref(left, addr_taken, cur);
+            gen_operand_deref(right, addr_taken, cur);
+        }
+        &mir_types.Rvalue.UnaryOp { operator: _, ref operand } => {
+            gen_operand_deref(operand, addr_taken, cur);
+        }
+        &mir_types.Rvalue.Cast { ref operand, target_ty: _ } => {
+            gen_operand_deref(operand, addr_taken, cur);
+        }
+        &mir_types.Rvalue.Aggregate { kind: _, ref operands } => {
+            for i in 0usize..operands.len() {
+                gen_operand_deref(&operands[i], addr_taken, cur);
+            }
+        }
+        &mir_types.Rvalue.Discriminant(ref place) => gen_place_deref(place, addr_taken, cur),
+        &mir_types.Rvalue.Len(ref place) => gen_place_deref(place, addr_taken, cur),
+        &mir_types.Rvalue.ArrayToSlice { ref array_ref, array_len: _ } => {
+            gen_operand_deref(array_ref, addr_taken, cur);
+        }
+        &mir_types.Rvalue.ZeroInit(_) => {}
+    }
+}
+
+fn kill_all(cur: &mut Vec<bool>) {
+    for i in 0usize..cur.len() {
+        cur[i] = false;
+    }
+}
+
+fn apply_stmt_transfer(stmt: &mir_stmt.Statement, addr_taken: &Vec<bool>, cur: &mut Vec<bool>) {
+    match &stmt.kind {
+        &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
+            // Codegen emits LHS place addr first, then RHS rvalue, then stores to LHS.
+            gen_place_deref(place, addr_taken, cur);
+            gen_rvalue_deref(rvalue, addr_taken, cur);
+            // Direct overwrite of a local kills its validated status.
+            if !place.is_static() && place.projection.len() == 0 {
+                let idx = place.local.as_usize();
+                if idx < cur.len() {
+                    cur[idx] = false;
+                }
+            }
+        }
+        &mir_stmt.StatementKind.StorageLive(ref local) => {
+            let idx = local.as_usize();
+            if idx < cur.len() {
+                cur[idx] = false;
+            }
+        }
+        &mir_stmt.StatementKind.StorageDead(_) => {
+            // Region-allocated local StorageDead calls blood_unregister_allocation.
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.Drop(_) => {
+            // Drop may call blood_free.
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.Deinit(ref place) => {
+            if !place.is_static() && place.projection.len() == 0 {
+                let idx = place.local.as_usize();
+                if idx < cur.len() {
+                    cur[idx] = false;
+                }
+            }
+        }
+        &mir_stmt.StatementKind.SetDiscriminant { ref place, variant_idx: _ } => {
+            gen_place_deref(place, addr_taken, cur);
+        }
+        &mir_stmt.StatementKind.CopyNonOverlapping { ref src, ref dst, ref count } => {
+            gen_operand_deref(src, addr_taken, cur);
+            gen_operand_deref(dst, addr_taken, cur);
+            gen_operand_deref(count, addr_taken, cur);
+        }
+        &mir_stmt.StatementKind.PushHandler { handler_id: _, state_place: _, state_kind: _, allocation_tier: _, inline_mode: _ } => {
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.PopHandler { handler_id: _ } => {
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.PushInlineHandler { effect_id: _, operations: _, dest: _ } => {
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.CallReturnClause { handler_id: _, handler_name: _, body_result: _, state_place: _, destination: _ } => {
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.CallFinallyClause { handler_id: _, state_place: _ } => {
+            kill_all(cur);
+        }
+        &mir_stmt.StatementKind.EnterUnchecked(_) => {}
+        &mir_stmt.StatementKind.ExitUnchecked(_) => {}
+        &mir_stmt.StatementKind.Nop => {}
+        &mir_stmt.StatementKind.Safepoint => {}
+        &mir_stmt.StatementKind.RegionEnter { region_local: _ } => {}
+        &mir_stmt.StatementKind.RegionExit { region_local: _ } => {
+            // RegionExit calls blood_region_destroy, invalidating region generations.
+            kill_all(cur);
+        }
+    }
+}
+
+fn apply_term_transfer(term: &mir_term.Terminator, addr_taken: &Vec<bool>, cur: &mut Vec<bool>) {
+    match &term.kind {
+        &mir_term.TerminatorKind.Goto { target: _ } => {}
+        &mir_term.TerminatorKind.Return => {}
+        &mir_term.TerminatorKind.Unreachable => {}
+        &mir_term.TerminatorKind.SwitchInt { ref discr, targets: _ } => {
+            gen_operand_deref(discr, addr_taken, cur);
+        }
+        &mir_term.TerminatorKind.Assert { ref cond, expected: _, msg: _, target: _, unwind: _ } => {
+            gen_operand_deref(cond, addr_taken, cur);
+        }
+        &mir_term.TerminatorKind.Call { func: _, args: _, destination: _, target: _, unwind: _ } => {
+            // Callee may free memory, reallocate buffers, or destroy regions.
+            kill_all(cur);
+        }
+        &mir_term.TerminatorKind.Perform { effect_id: _, op_index: _, args: _, destination: _, target: _, is_tail_resumptive: _ } => {
+            // Handler may invalidate allocations or suspend across region destruction.
+            kill_all(cur);
+        }
+        &mir_term.TerminatorKind.Resume { value: _, destination: _, target: _ } => {
+            kill_all(cur);
+        }
+        &mir_term.TerminatorKind.Drop { place: _, target: _, unwind: _ } => {
+            kill_all(cur);
+        }
+        &mir_term.TerminatorKind.StaleReference { ptr: _, expected_gen: _, actual_gen: _ } => {
+            kill_all(cur);
+        }
+    }
+}
+
+fn mark_place_addr_taken(place: &mir_types.Place, addr_taken: &mut Vec<bool>) {
+    if !place.is_static() && place.projection.len() == 0 {
+        let idx = place.local.as_usize();
+        if idx < addr_taken.len() {
+            addr_taken[idx] = true;
+        }
+    }
+}
+
+fn mark_stmt_addr_taken(stmt: &mir_stmt.Statement, addr_taken: &mut Vec<bool>) {
+    match &stmt.kind {
+        &mir_stmt.StatementKind.Assign { place: _, ref rvalue } => {
+            match rvalue {
+                &mir_types.Rvalue.Ref { ref place, mutable: _ } => {
+                    mark_place_addr_taken(place, addr_taken);
+                }
+                &mir_types.Rvalue.AddressOf { ref place, mutable: _ } => {
+                    mark_place_addr_taken(place, addr_taken);
+                }
+                &mir_types.Rvalue.Use(_) => {}
+                &mir_types.Rvalue.BinaryOp { operator: _, left: _, right: _ } => {}
+                &mir_types.Rvalue.UnaryOp { operator: _, operand: _ } => {}
+                &mir_types.Rvalue.Cast { operand: _, target_ty: _ } => {}
+                &mir_types.Rvalue.Aggregate { kind: _, operands: _ } => {}
+                &mir_types.Rvalue.Discriminant(_) => {}
+                &mir_types.Rvalue.Len(_) => {}
+                &mir_types.Rvalue.ArrayToSlice { array_ref: _, array_len: _ } => {}
+                &mir_types.Rvalue.ZeroInit(_) => {}
+            }
+        }
+        &mir_stmt.StatementKind.PushHandler { handler_id: _, ref state_place, state_kind: _, allocation_tier: _, inline_mode: _ } => {
+            mark_place_addr_taken(state_place, addr_taken);
+        }
+        &mir_stmt.StatementKind.CallReturnClause { handler_id: _, handler_name: _, body_result: _, ref state_place, destination: _ } => {
+            mark_place_addr_taken(state_place, addr_taken);
+        }
+        &mir_stmt.StatementKind.CallFinallyClause { handler_id: _, ref state_place } => {
+            mark_place_addr_taken(state_place, addr_taken);
+        }
+        &mir_stmt.StatementKind.StorageLive(_) => {}
+        &mir_stmt.StatementKind.StorageDead(_) => {}
+        &mir_stmt.StatementKind.Drop(_) => {}
+        &mir_stmt.StatementKind.PopHandler { handler_id: _ } => {}
+        &mir_stmt.StatementKind.PushInlineHandler { effect_id: _, operations: _, dest: _ } => {}
+        &mir_stmt.StatementKind.Deinit(_) => {}
+        &mir_stmt.StatementKind.SetDiscriminant { place: _, variant_idx: _ } => {}
+        &mir_stmt.StatementKind.CopyNonOverlapping { src: _, dst: _, count: _ } => {}
+        &mir_stmt.StatementKind.EnterUnchecked(_) => {}
+        &mir_stmt.StatementKind.ExitUnchecked(_) => {}
+        &mir_stmt.StatementKind.Nop => {}
+        &mir_stmt.StatementKind.Safepoint => {}
+        &mir_stmt.StatementKind.RegionEnter { region_local: _ } => {}
+        &mir_stmt.StatementKind.RegionExit { region_local: _ } => {}
+    }
+}
+
+fn operand_has_deref(op: &mir_types.Operand) -> bool {
+    match op {
+        &mir_types.Operand.Copy(ref place) => place_has_first_deref(place),
+        &mir_types.Operand.Move(ref place) => place_has_first_deref(place),
+        &mir_types.Operand.Constant(_) => false,
+    }
+}
+
+fn stmt_has_deref(stmt: &mir_stmt.Statement) -> bool {
+    match &stmt.kind {
+        &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
+            if place_has_first_deref(place) {
+                return true;
+            }
+            match rvalue {
+                &mir_types.Rvalue.Use(ref op) => operand_has_deref(op),
+                &mir_types.Rvalue.Ref { ref place, mutable: _ } => place_has_first_deref(place),
+                &mir_types.Rvalue.AddressOf { ref place, mutable: _ } => place_has_first_deref(place),
+                &mir_types.Rvalue.BinaryOp { operator: _, ref left, ref right } => {
+                    operand_has_deref(left) || operand_has_deref(right)
+                }
+                &mir_types.Rvalue.UnaryOp { operator: _, ref operand } => operand_has_deref(operand),
+                &mir_types.Rvalue.Cast { ref operand, target_ty: _ } => operand_has_deref(operand),
+                &mir_types.Rvalue.Aggregate { kind: _, ref operands } => {
+                    for i in 0usize..operands.len() {
+                        if operand_has_deref(&operands[i]) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                &mir_types.Rvalue.Discriminant(ref p) => place_has_first_deref(p),
+                &mir_types.Rvalue.Len(ref p) => place_has_first_deref(p),
+                &mir_types.Rvalue.ArrayToSlice { ref array_ref, array_len: _ } => operand_has_deref(array_ref),
+                &mir_types.Rvalue.ZeroInit(_) => false,
+            }
+        }
+        &mir_stmt.StatementKind.SetDiscriminant { ref place, variant_idx: _ } => place_has_first_deref(place),
+        &mir_stmt.StatementKind.CopyNonOverlapping { ref src, ref dst, ref count } => {
+            operand_has_deref(src) || operand_has_deref(dst) || operand_has_deref(count)
+        }
+        &mir_stmt.StatementKind.StorageLive(_) => false,
+        &mir_stmt.StatementKind.StorageDead(_) => false,
+        &mir_stmt.StatementKind.Drop(ref place) => place_has_first_deref(place),
+        &mir_stmt.StatementKind.PushHandler { handler_id: _, state_place: _, state_kind: _, allocation_tier: _, inline_mode: _ } => false,
+        &mir_stmt.StatementKind.PopHandler { handler_id: _ } => false,
+        &mir_stmt.StatementKind.PushInlineHandler { effect_id: _, operations: _, dest: _ } => false,
+        &mir_stmt.StatementKind.CallReturnClause { handler_id: _, handler_name: _, ref body_result, state_place: _, destination: _ } => {
+            operand_has_deref(body_result)
+        }
+        &mir_stmt.StatementKind.CallFinallyClause { handler_id: _, state_place: _ } => false,
+        &mir_stmt.StatementKind.Deinit(ref place) => place_has_first_deref(place),
+        &mir_stmt.StatementKind.EnterUnchecked(_) => false,
+        &mir_stmt.StatementKind.ExitUnchecked(_) => false,
+        &mir_stmt.StatementKind.Nop => false,
+        &mir_stmt.StatementKind.Safepoint => false,
+        &mir_stmt.StatementKind.RegionEnter { region_local: _ } => false,
+        &mir_stmt.StatementKind.RegionExit { region_local: _ } => false,
+    }
+}
+
+fn term_has_deref(term: &mir_term.Terminator) -> bool {
+    match &term.kind {
+        &mir_term.TerminatorKind.Goto { target: _ } => false,
+        &mir_term.TerminatorKind.Return => false,
+        &mir_term.TerminatorKind.Unreachable => false,
+        &mir_term.TerminatorKind.SwitchInt { ref discr, targets: _ } => operand_has_deref(discr),
+        &mir_term.TerminatorKind.Assert { ref cond, expected: _, msg: _, target: _, unwind: _ } => operand_has_deref(cond),
+        &mir_term.TerminatorKind.Call { ref func, ref args, destination: _, target: _, unwind: _ } => {
+            if operand_has_deref(func) { return true; }
+            for i in 0usize..args.len() {
+                if operand_has_deref(&args[i]) { return true; }
+            }
+            false
+        }
+        &mir_term.TerminatorKind.Perform { effect_id: _, op_index: _, ref args, destination: _, target: _, is_tail_resumptive: _ } => {
+            for i in 0usize..args.len() {
+                if operand_has_deref(&args[i]) { return true; }
+            }
+            false
+        }
+        &mir_term.TerminatorKind.Resume { ref value, destination: _, target: _ } => {
+            match value {
+                &Option.Some(ref op) => operand_has_deref(op),
+                &Option.None => false,
+            }
+        }
+        &mir_term.TerminatorKind.Drop { ref place, target: _, unwind: _ } => place_has_first_deref(place),
+        &mir_term.TerminatorKind.StaleReference { ref ptr, expected_gen: _, actual_gen: _ } => place_has_first_deref(ptr),
+    }
+}
