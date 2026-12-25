@@ -1654,9 +1654,8 @@ fn lower_handler_return(
     next_idx += 1;
 
     let param_count = next_idx;
-    if ctx.next_local_id < param_count {
-        ctx.next_local_id = param_count;
-    }
+    let saved_next_local_id = ctx.next_local_id;
+    ctx.next_local_id = param_count;
 
     // Clear body_locals, lower body, merge accumulated locals
     ctx.body_locals = Vec.new();
@@ -1671,6 +1670,7 @@ fn lower_handler_return(
     ctx.body_locals = Vec.new();
 
     ctx.resolver.pop_scope();
+    ctx.next_local_id = saved_next_local_id;
 
     let body = hir_expr.Body.new(body_id, locals, param_count, body_expr);
     ctx.add_body(body_id, body);
@@ -1709,9 +1709,8 @@ fn lower_handler_finally(
     }
 
     let param_count = next_idx;
-    if ctx.next_local_id < param_count {
-        ctx.next_local_id = param_count;
-    }
+    let saved_next_local_id = ctx.next_local_id;
+    ctx.next_local_id = param_count;
 
     ctx.body_locals = Vec.new();
     let body_expr = hir_lower_expr.lower_block_to_expr(ctx, finally_block);
@@ -1725,6 +1724,7 @@ fn lower_handler_finally(
     ctx.body_locals = Vec.new();
 
     ctx.resolver.pop_scope();
+    ctx.next_local_id = saved_next_local_id;
 
     let body = hir_expr.Body.new(body_id, locals, param_count, body_expr);
     ctx.add_body(body_id, body);
@@ -1786,9 +1786,8 @@ fn lower_op_impl(
     }
 
     let param_count = next_idx;
-    if ctx.next_local_id < param_count {
-        ctx.next_local_id = param_count;
-    }
+    let saved_next_local_id = ctx.next_local_id;
+    ctx.next_local_id = param_count;
 
     // Clear body_locals, lower body, merge accumulated locals
     ctx.body_locals = Vec.new();
@@ -1804,6 +1803,7 @@ fn lower_op_impl(
     ctx.body_locals = Vec.new();
 
     ctx.resolver.pop_scope();
+    ctx.next_local_id = saved_next_local_id;
 
     let body = hir_expr.Body.new(body_id, locals, param_count, body_expr);
     ctx.add_body(body_id, body);

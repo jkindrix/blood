@@ -70,11 +70,11 @@ pub fn lower_fn_body(
 
     let param_count = params.len() as u32;
 
-    // Ensure body let-bindings get LocalIds that don't collide with parameter IDs.
-    // Parameters use hardcoded LocalId(0..n-1), so body locals must start at n.
-    if ctx.next_local_id < param_count {
-        ctx.next_local_id = param_count;
-    }
+    // Reset per-body LocalId counter right after parameters (0..param_count-1)
+    // so every body has compact, dense LocalIds instead of monotonically growing
+    // crate-wide IDs that caused O(N^2) dummy LocalInfo padding in typeck.
+    let saved_next_local_id = ctx.next_local_id;
+    ctx.next_local_id = param_count;
 
     // Clear the body_locals accumulator before lowering the body.
     // During body lowering, lower_pattern will push binding locals here.
@@ -120,8 +120,9 @@ pub fn lower_fn_body(
     }
     ctx.body_locals = Vec.new();
 
-    // Pop the function scope
+    // Pop the function scope and restore outer next_local_id
     ctx.resolver.pop_scope();
+    ctx.next_local_id = saved_next_local_id;
 
     hir_expr.Body.new(body_id, locals, param_count, body_lowered)
 }

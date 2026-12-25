@@ -3039,6 +3039,8 @@ fn check_body(checker: &mut typeck.TypeChecker, body: &hir_expr.Body, return_ty:
         }
     }
     let needed = (max_id - base + 1) as usize;
+    // Pre-size locals Vec to avoid geometric doubling waste inside typeck_region
+    checker.locals = Vec.with_capacity(needed);
     // Pre-fill with dummy locals
     for pad in 0usize..needed {
         checker.add_local(

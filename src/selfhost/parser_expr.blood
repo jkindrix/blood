@@ -65,13 +65,7 @@ fn is_block_like_expr(expr: &ast.Expr) -> bool {
 
 /// Returns true if there is a newline between the previous token and the current token.
 fn has_newline_before_current(parser: &mut parser_base.Parser) -> bool {
-    for i in 0usize..parser.current.leading_trivia.len() {
-        match parser.current.leading_trivia[i].kind {
-            token.TriviaKind.Newline => { return true; }
-            _ => {}
-        }
-    }
-    false
+    parser.current.has_leading_newline
 }
 
 /// Returns true if the token kind is a continuation token per §5.2.1.
