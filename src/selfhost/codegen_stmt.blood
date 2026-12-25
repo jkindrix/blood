@@ -264,9 +264,9 @@ pub fn emit_statement(
             // Get state pointer
             let state_void_ptr = codegen_place.emit_place_addr(ctx, state_place);
 
-            // Get or create evidence vector (using alloca to avoid phi predecessor issue)
+            // Get or create evidence vector (entry-block alloca so loops don't leak stack)
             let ev_alloca = ctx.fresh_temp_cg();
-            ctx.emit_alloca_cg(&ev_alloca, "ptr");
+            ctx.defer_entry_alloca_cg(&ev_alloca, "ptr");
 
             let ev_cur = ctx.fresh_temp_cg();
             ctx.write_indent();
@@ -428,16 +428,10 @@ pub fn emit_statement(
             ctx.write_string(&prompt_i64_cgname);
             ctx.write(")\n");
 
-            // EFF-OPT-003: Only set inline hint for single-handler scopes (depth 1).
-            // For nested handlers, the inner set_inline would overwrite the outer one,
-            // making the optimization unreliable.
+            // Track handler depth (inline evidence hint is maintained inside
+            // blood_evidence_push_by_index / blood_evidence_pop, avoiding two
+            // extra FFI calls per handler scope).
             ctx.handler_depth = ctx.handler_depth + 1;
-            if ctx.handler_depth <= 1 {
-                ctx.write_indent();
-                ctx.write("call void @blood_evidence_set_inline(i64 ");
-                ctx.write_string(&effect_id_val);
-                ctx.write(")\n");
-            }
 
             // Handler abort support (libmprompt path).
             //
@@ -474,28 +468,22 @@ pub fn emit_statement(
                 body_fn_sym.push_str("_");
                 body_fn_sym.push_str(codegen_types.format_u64(push_block_idx as u64).as_str());
 
-                // 1. normal_flag (i1) — body_fn writes 1 on successful return
+                // 1. normal_flag (i1) — entry-block alloca so handlers in loops
+                // do not leak stack space. Body_fn writes 1 on successful return
                 // via the %normal_flag_ptr alloca it receives through env.
-                // Initialized to 0 so the post-enter branch defaults to abort
-                // when body_fn is destroyed without completing.
+                // Re-initialized to 0 on every entry so the post-enter branch
+                // defaults to abort when body_fn is destroyed without completing.
                 let normal_flag = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&normal_flag);
-                ctx.write(" = alloca i1, align 1\n");
+                ctx.defer_entry_alloca_cg(&normal_flag, "i1");
                 ctx.write_indent();
                 ctx.write("store i1 0, ptr ");
                 ctx.write_cgname(&normal_flag);
                 ctx.write(", align 1\n");
 
                 // 2. env struct: one ptr per capture + trailing ptr for the
-                // normal_flag alloca. Layout matches the emission in
-                // codegen_body_fn.append_env_type_decl.
+                // normal_flag alloca. Entry-block alloca for loop safety.
                 let env = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&env);
-                ctx.write(" = alloca ");
-                ctx.write(env_ty.as_str());
-                ctx.write(", align 8\n");
+                ctx.defer_entry_alloca_cg(&env, env_ty.as_str());
 
                 // 3. Pack captures. local_cg returns %_N (the outer-frame
                 // alloca) because we are NOT in body_fn mode here — the env
@@ -578,12 +566,9 @@ pub fn emit_statement(
                 ctx.write(", align 8\n");
 
                 // 5. abort_result — consumed by CallReturnClause's abort
-                // path. Initialized to 0 so a normal return without any
-                // abort writer still produces a well-defined value.
+                // path. Entry-block alloca, re-initialized to 0 on every entry.
                 let abort_result = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&abort_result);
-                ctx.write(" = alloca i64, align 8\n");
+                ctx.defer_entry_alloca_cg(&abort_result, "i64");
                 ctx.write_indent();
                 ctx.write("store i64 0, ptr ");
                 ctx.write_cgname(&abort_result);
@@ -698,11 +683,7 @@ pub fn emit_statement(
             ctx.write_cgname(&ev_cur);
             ctx.write(")\n");
 
-            // EFF-OPT-003: Only clear inline hint if we set it (depth was ≤ 1)
-            if ctx.handler_depth <= 1 {
-                ctx.write_indent();
-                ctx.write("call void @blood_evidence_clear_inline()\n");
-            }
+            // Inline evidence hint is updated inside blood_evidence_pop.
             if ctx.handler_depth > 0 {
                 ctx.handler_depth = ctx.handler_depth - 1;
             }
@@ -868,9 +849,9 @@ pub fn emit_statement(
 
             if had_temp_stub { region_activate(ctx.fn_temp_region); }
 
-            // Get or create evidence vector (using alloca to avoid phi predecessor issue)
+            // Get or create evidence vector (entry-block alloca so loops don't leak stack)
             let ev_alloca = ctx.fresh_temp_cg();
-            ctx.emit_alloca_cg(&ev_alloca, "ptr");
+            ctx.defer_entry_alloca_cg(&ev_alloca, "ptr");
 
             let ev_cur = ctx.fresh_temp_cg();
             ctx.write_indent();
@@ -913,11 +894,10 @@ pub fn emit_statement(
             let actual_count = if op_count > 0 { op_count } else { 1usize };
             let actual_count_str = codegen_types.format_u64(actual_count as u64);
             let ops_alloca = ctx.fresh_temp_cg();
-            ctx.write_indent();
-            ctx.write_cgname(&ops_alloca);
-            ctx.write(" = alloca [");
-            ctx.write_string(&actual_count_str);
-            ctx.write(" x ptr]\n");
+            let mut ops_arr_ty = common.make_string("[");
+            ops_arr_ty.push_str(actual_count_str.as_str());
+            ops_arr_ty.push_str(" x ptr]");
+            ctx.defer_entry_alloca_cg(&ops_alloca, ops_arr_ty.as_str());
 
             // Store each wrapper function pointer in the array
             for oi in 0usize..op_count {
@@ -980,13 +960,9 @@ pub fn emit_statement(
                 }
                 struct_ty.push_str(" }");
 
-                // Alloca the struct
+                // Entry-block alloca for inline captures struct (loop-safe)
                 let state_alloca = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&state_alloca);
-                ctx.write(" = alloca ");
-                ctx.write_string(&struct_ty);
-                ctx.write("\n");
+                ctx.defer_entry_alloca_cg(&state_alloca, struct_ty.as_str());
 
                 // Store pointer to each captured local's alloca into the struct
                 for ci in 0usize..cap_tys.len() {
@@ -1123,23 +1099,15 @@ pub fn emit_statement(
                 //    can safely write to it (body_fn always does, even
                 //    for inline).
                 let inline_normal_flag = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&inline_normal_flag);
-                ctx.write(" = alloca i1, align 1\n");
+                ctx.defer_entry_alloca_cg(&inline_normal_flag, "i1");
                 ctx.write_indent();
                 ctx.write("store i1 0, ptr ");
                 ctx.write_cgname(&inline_normal_flag);
                 ctx.write(", align 1\n");
 
-                // 2. env struct alloca. Layout: captures.len() * 2 slots
-                //    for (base, gen) pairs + 1 trailing slot for
-                //    normal_flag_ptr. See codegen_body_fn.append_env_type_decl.
+                // 2. env struct alloca (entry-block hoisted for loop safety).
                 let inline_env = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&inline_env);
-                ctx.write(" = alloca ");
-                ctx.write(env_ty.as_str());
-                ctx.write(", align 8\n");
+                ctx.defer_entry_alloca_cg(&inline_env, env_ty.as_str());
 
                 // 3. Pack captures: per capture i, store &_<L> at slot 2*i
                 //    (base) and &_<L>_gen (or null) at slot 2*i+1 (gen).

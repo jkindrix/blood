@@ -628,6 +628,7 @@ do_build_blood_runtime() {
     [ -f "$rt_dir/rt_mprompt_shim.c" ] || die "rt_mprompt_shim.c not found at $rt_dir/rt_mprompt_shim.c"
     [ -f "$rt_dir/rt_hashmap.c" ] || die "rt_hashmap.c not found at $rt_dir/rt_hashmap.c"
     command -v python3 >/dev/null || die "python3 required for IR post-processing"
+    command -v "$OPT" >/dev/null || die "$OPT required for runtime IR optimization"
     command -v "$LLC" >/dev/null || die "$LLC required for object compilation"
     command -v "$CLANG" >/dev/null || die "$CLANG required for C runtime pieces"
 
@@ -651,6 +652,19 @@ do_build_blood_runtime() {
     python3 "$rt_dir/build_runtime.py" $debug_alloc "$rt_build/lib.ll" "$rt_build/lib_clean.ll"
     ok "IR post-processed"
 
+    step "Optimizing runtime IR (opt -O2)"
+    local opt_out="$rt_build/lib_clean.opt.log"
+    local opt_status=0
+    "$OPT" -passes='default<O2>' "$rt_build/lib_clean.ll" \
+        -o "$rt_build/lib_opt.bc" >"$opt_out" 2>&1 || opt_status=$?
+    grep -v 'inlinable function\|ignoring invalid debug' "$opt_out" || true
+    rm -f "$opt_out"
+    if [ "$opt_status" -ne 0 ]; then
+        die "$OPT failed (exit $opt_status) optimizing runtime IR at $rt_build/lib_clean.ll"
+    fi
+    [ -f "$rt_build/lib_opt.bc" ] || die "$OPT did not produce $rt_build/lib_opt.bc"
+    ok "IR optimized"
+
     step "Compiling to archive"
     # Capture llc output to a temp file, then filter with grep separately.
     # Going through a temp file (instead of a pipe) lets us check llc's exit
@@ -666,7 +680,7 @@ do_build_blood_runtime() {
     # noise lines. See commit history around 2026-04-11 session 7 for detail.
     local llc_out="$rt_build/lib_clean.llc.log"
     local llc_status=0
-    "$LLC" -filetype=obj -relocation-model=pic "$rt_build/lib_clean.ll" \
+    "$LLC" -O2 -filetype=obj -relocation-model=pic "$rt_build/lib_opt.bc" \
         -o "$rt_build/lib.o" >"$llc_out" 2>&1 || llc_status=$?
     # Surface any noise lines llc emitted (filtered to hide known-benign warnings).
     # Ignore grep's exit code; `grep || true` is safe here because we only want

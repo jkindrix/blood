@@ -76,6 +76,15 @@ static mut REG_INIT: i32 = 0;
 #[thread_local]
 static mut NEXT_REGION_ID: i64 = 1;
 
+// 1-entry TLS hot-region lookup cache (invalidated on destroy).
+#[thread_local]
+static mut LAST_REG_ID: i64 = 0;
+#[thread_local]
+static mut LAST_REG_IDX: i64 = -1;
+
+// Cached system page size (queried once via sysconf).
+static mut CACHED_PAGE_SIZE: i64 = 0;
+
 // Active region stack (thread-local)
 #[thread_local]
 static mut STACK_DATA: *mut u8 = @unsafe { 0 as *mut u8 };    // i64 per slot
@@ -128,9 +137,19 @@ fn write_i32(base: *mut u8, idx: i64, val: i32) {
 // Find registry slot for a region ID, returns index or -1
 fn find_region(region_id: i64) -> i64 {
     @unsafe {
+        if LAST_REG_ID == region_id {
+            let cached: i64 = LAST_REG_IDX;
+            if cached >= 0 && cached < REG_COUNT {
+                if read_i64(REG_IDS, cached) == region_id {
+                    return cached;
+                }
+            }
+        }
         let mut i: i64 = 0;
         while i < REG_COUNT {
             if read_i64(REG_IDS, i) == region_id {
+                LAST_REG_ID = region_id;
+                LAST_REG_IDX = i;
                 return i;
             }
             i = i + 1;
@@ -139,14 +158,23 @@ fn find_region(region_id: i64) -> i64 {
     }
 }
 
-// Get system page size
+// Get system page size (cached after first sysconf call)
 fn page_size() -> i64 {
-    libc.sys_sysconf(libc.SC_PAGESIZE())
+    @unsafe {
+        if CACHED_PAGE_SIZE == 0 {
+            CACHED_PAGE_SIZE = libc.sys_sysconf(libc.SC_PAGESIZE());
+        }
+        CACHED_PAGE_SIZE
+    }
 }
 
-// Round up to alignment (power of 2)
+// Round up to alignment (bitmask fast path for power-of-2 alignments; avoids 64-bit IDIV)
 fn round_up(x: i64, align: i64) -> i64 {
-    (x + align - 1) / align * align
+    if align > 0 && (align & (align - 1)) == 0 {
+        (x + align - 1) & (0 - align)
+    } else {
+        (x + align - 1) / align * align
+    }
 }
 
 // ============================================================================
@@ -221,6 +249,8 @@ pub fn rt_blood_region_create(initial_size: i64, max_size: i64) -> i64 {
         let region_gen: i32 = alloc.next_gen();
         write_i32(REG_GEN, idx, region_gen);
         REG_COUNT = REG_COUNT + 1;
+        LAST_REG_ID = rid;
+        LAST_REG_IDX = idx;
 
         // Register for per-region validation (read by blood_validate_generation)
         let base_addr: i64 = alloc.ptr_to_addr(base);
@@ -274,6 +304,8 @@ pub fn rt_blood_region_destroy(region_id: i64) {
             write_i32(REG_GEN, idx, read_i32(REG_GEN, last));
         }
         REG_COUNT = REG_COUNT - 1;
+        LAST_REG_ID = 0;
+        LAST_REG_IDX = -1;
     }
 }
 
@@ -283,15 +315,25 @@ pub fn rt_blood_region_reset(region_id: i64) {
         let idx: i64 = find_region(region_id);
         if idx < 0 { return; }
 
-        // Release physical pages back to OS (keeps virtual mapping)
+        // Zero only touched bytes [0..offset] for small resets (<= 64 KB) to avoid
+        // repeated madvise(MADV_DONTNEED) syscalls + page faults in hot bump loops.
+        // For larger regions, keep the first 64 KB warm and release excess pages.
         let base: *mut u8 = alloc.addr_to_ptr(read_i64(REG_BASE, idx));
+        let offset: i64 = read_i64(REG_OFFSET, idx);
         let committed: i64 = read_i64(REG_COMMITTED, idx);
-        if committed > 0 {
-            if DEBUG_ALLOC_MODE != 0 {
-                // Debug mode: zero out calloc'd memory instead of madvise
-                libc.sys_memset(base, 0, committed as u64);
+        if offset > 0 {
+            let warm_limit: i64 = 65536;
+            if DEBUG_ALLOC_MODE != 0 || offset <= warm_limit {
+                libc.sys_memset(base, 0, offset as u64);
             } else {
-                libc.sys_madvise(base, committed as u64, libc.MADV_DONTNEED());
+                libc.sys_memset(base, 0, warm_limit as u64);
+                let ps: i64 = page_size();
+                let mut release_end: i64 = round_up(offset, ps);
+                if release_end > committed { release_end = committed; }
+                if release_end > warm_limit {
+                    let excess_ptr: *mut u8 = alloc.addr_to_ptr(read_i64(REG_BASE, idx) + warm_limit);
+                    libc.sys_madvise(excess_ptr, (release_end - warm_limit) as u64, libc.MADV_DONTNEED());
+                }
             }
         }
 
@@ -504,8 +546,8 @@ pub fn dispatch_alloc_or_abort(size: i64, out_gen: *mut i32) -> i64 {
         if active_rid > 0 {
             let addr: i64 = rt_blood_region_alloc(active_rid, size, 16);
             if addr != 0 {
-                let ridx: i64 = find_region(active_rid);
-                let g: i32 = if ridx >= 0 { read_i32(REG_GEN, ridx) } else { 0 };
+                let ridx: i64 = LAST_REG_IDX;
+                let g: i32 = if ridx >= 0 && ridx < REG_COUNT { read_i32(REG_GEN, ridx) } else { 0 };
                 *out_gen = g;
                 return addr;
             }
