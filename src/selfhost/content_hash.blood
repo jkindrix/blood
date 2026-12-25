@@ -1,16 +1,21 @@
 module blood.content_hash;
 
-// Blood Self-Hosted Compiler — Content Hash Pipeline
+// Blood Self-Hosted Compiler — Content Hash Pipeline (Pillar 2 / GAP-11)
 //
-// Combines AST canonicalization (canonical.blood) with BLAKE3-256 hashing
-// to produce deterministic 32-byte content identities for definitions.
+// Combines AST canonicalization (canonical.blood) with BLAKE3-256 hashing and
+// Tarjan's Strongly Connected Components (SCC) topological decomposition to
+// produce DefId-independent, permutation-invariant 32-byte Merkle-DAG content
+// identities for all crate definitions.
 
 mod common;
 mod hir_def;
 mod hir_ty;
 mod hir_expr;
 mod hir_item;
+mod hir_lower_ctx;
 mod type_intern;
+mod interner;
+mod hashmap;
 mod canonical;
 
 // ============================================================
@@ -33,19 +38,19 @@ fn mp(i: usize) -> usize {
     0
 }
 
-fn rotr(x: u32, n: u32) -> u32 { (x >> n) | (x << (32 - n)) }
+fn rotr(x: u32, n: u32) -> u32 { (x >> n) | (x << (32u32 - n)) }
 
 fn le_u32(d: &Vec<u8>, o: usize) -> u32 {
-    (d[o] as u32)|((d[o+1] as u32)<<8)|((d[o+2] as u32)<<16)|((d[o+3] as u32)<<24)
+    (d[o] as u32)|((d[o+1] as u32)<<8u32)|((d[o+2] as u32)<<16u32)|((d[o+3] as u32)<<24u32)
 }
 
 struct S16 { s: [u32; 16] }
 
 fn g(st: &mut S16, a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    st.s[a] = st.s[a]+st.s[b]+mx; st.s[d] = rotr(st.s[d]^st.s[a], 16);
-    st.s[c] = st.s[c]+st.s[d]; st.s[b] = rotr(st.s[b]^st.s[c], 12);
-    st.s[a] = st.s[a]+st.s[b]+my; st.s[d] = rotr(st.s[d]^st.s[a], 8);
-    st.s[c] = st.s[c]+st.s[d]; st.s[b] = rotr(st.s[b]^st.s[c], 7);
+    st.s[a] = st.s[a]+st.s[b]+mx; st.s[d] = rotr(st.s[d]^st.s[a], 16u32);
+    st.s[c] = st.s[c]+st.s[d]; st.s[b] = rotr(st.s[b]^st.s[c], 12u32);
+    st.s[a] = st.s[a]+st.s[b]+my; st.s[d] = rotr(st.s[d]^st.s[a], 8u32);
+    st.s[c] = st.s[c]+st.s[d]; st.s[b] = rotr(st.s[b]^st.s[c], 7u32);
 }
 
 fn rnd(st: &mut S16, m: &[u32; 16]) {
@@ -66,7 +71,7 @@ fn compress(cv: &[u32; 8], bw: &[u32; 16], ctr: u64, blen: u32, fl: u32) -> S16 
     let mut st = S16 { s: [
         cv[0],cv[1],cv[2],cv[3],cv[4],cv[5],cv[6],cv[7],
         iv(0),iv(1),iv(2),iv(3),
-        ctr as u32,(ctr>>32) as u32,blen,fl,
+        ctr as u32,(ctr>>32u64) as u32,blen,fl,
     ] };
     let mut b: [u32; 16] = [bw[0],bw[1],bw[2],bw[3],bw[4],bw[5],bw[6],bw[7],
                              bw[8],bw[9],bw[10],bw[11],bw[12],bw[13],bw[14],bw[15]];
@@ -88,14 +93,14 @@ fn ocv(o: &Out) -> [u32; 8] { f8(&compress(&o.cv, &o.bw, o.ctr, o.blen, o.fl)) }
 fn oroot(o: &Out, r: &mut Vec<u8>) {
     let mut c: u64 = 0; let mut p: usize = 0;
     while p < r.len() {
-        let w = compress(&o.cv, &o.bw, c, o.blen, o.fl | 8);
+        let w = compress(&o.cv, &o.bw, c, o.blen, o.fl | 8u32);
         let mut i: usize = 0;
         while i < 16 && p < r.len() {
             let v: u32 = w.s[i];
-            if p<r.len(){r[p]=(v&0xFF)as u8;p+=1;}
-            if p<r.len(){r[p]=((v>>8)&0xFF)as u8;p+=1;}
-            if p<r.len(){r[p]=((v>>16)&0xFF)as u8;p+=1;}
-            if p<r.len(){r[p]=((v>>24)&0xFF)as u8;p+=1;}
+            if p<r.len(){r[p]=(v&0xFFu32)as u8;p+=1;}
+            if p<r.len(){r[p]=((v>>8u32)&0xFFu32)as u8;p+=1;}
+            if p<r.len(){r[p]=((v>>16u32)&0xFFu32)as u8;p+=1;}
+            if p<r.len(){r[p]=((v>>24u32)&0xFFu32)as u8;p+=1;}
             i += 1;
         }
         c += 1;
@@ -139,14 +144,14 @@ fn cs_out(c: &CS) -> Out {
     let mut i: usize = 0;
     while i < 16 { bw[i] = le_u32(&c.blk, i*4); i += 1; }
     let sf: u32 = if c.bc == 0 { 1 } else { 0 };
-    Out { cv:c.cv, bw:bw, ctr:c.cc, blen:c.bl, fl:c.fl|sf|2 }
+    Out { cv:c.cv, bw:bw, ctr:c.cc, blen:c.bl, fl:c.fl|sf|2u32 }
 }
 
 fn po(l: &[u32; 8], r: &[u32; 8], k: &[u32; 8], f: u32) -> Out {
     Out { cv:[k[0],k[1],k[2],k[3],k[4],k[5],k[6],k[7]],
           bw:[l[0],l[1],l[2],l[3],l[4],l[5],l[6],l[7],
               r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7]],
-          ctr:0, blen:64, fl:4|f }
+          ctr:0, blen:64, fl:4u32|f }
 }
 
 fn pcv(l: &[u32; 8], r: &[u32; 8], k: &[u32; 8], f: u32) -> [u32; 8] { ocv(&po(l,r,k,f)) }
@@ -161,7 +166,7 @@ fn blake3(input: &Vec<u8>) -> Vec<u8> {
             let cv = ocv(&cs_out(&cs));
             let mut nv = cv;
             let mut tc: u64 = cs.cc+1;
-            while tc & 1 == 0 { let pp = stk.pop().unwrap(); nv = pcv(&pp, &nv, &kw, 0); tc = tc >> 1; }
+            while tc & 1u64 == 0u64 { let pp = stk.pop().unwrap(); nv = pcv(&pp, &nv, &kw, 0); tc = tc >> 1u64; }
             stk.push(nv);
             cs = cs_new(&kw, cs.cc+1, 0);
         }
@@ -181,10 +186,10 @@ fn blake3(input: &Vec<u8>) -> Vec<u8> {
 }
 
 // ============================================================
-// Public API: Content Hash
+// Public API: Single-Function & Monomorphization Hashes
 // ============================================================
 
-/// Computes the BLAKE3-256 content hash of a canonicalized function body.
+/// Computes the BLAKE3-256 content hash of a canonicalized function body (legacy standalone API).
 pub fn hash_fn_body(body: &hir_expr.Body, sig: &hir_item.FnSig) -> Vec<u8> {
     let canonical_bytes = canonical.canonicalize_fn_body(body, sig);
     blake3(&canonical_bytes)
@@ -196,8 +201,8 @@ pub fn hash_to_hex(hash: &Vec<u8>) -> String {
     let mut i: usize = 0;
     while i < hash.len() {
         let b: u8 = hash[i];
-        let hi: u8 = (b >> 4) & 0x0F;
-        let lo: u8 = b & 0x0F;
+        let hi: u8 = (b >> 4u8) & 0x0Fu8;
+        let lo: u8 = b & 0x0Fu8;
         r.push((if hi < 10 { hi + 48 } else { hi + 87 }) as char);
         r.push((if lo < 10 { lo + 48 } else { lo + 87 }) as char);
         i += 1;
@@ -211,11 +216,765 @@ pub fn hash_mono_instance(generic_hash: &Vec<u8>, type_arg_name: &str) -> Vec<u8
     let mut combined: Vec<u8> = Vec.with_capacity(generic_hash.len() + 64);
     let mut i: usize = 0;
     while i < generic_hash.len() { combined.push(generic_hash[i]); i += 1; }
-    // Separator
     combined.push(0xFF);
-    // Append type arg name bytes
     i = 0;
     let tlen: usize = str_len(type_arg_name) as usize;
     while i < tlen { combined.push(type_arg_name.as_bytes()[i]); i += 1; }
     blake3(&combined)
+}
+
+// ============================================================
+// Crate-Wide Merkle-DAG Hashing via Tarjan SCC (GAP-11)
+// ============================================================
+
+const NODE_FN: u8 = 0;
+const NODE_STRUCT: u8 = 1;
+const NODE_ENUM: u8 = 2;
+const NODE_EFFECT: u8 = 3;
+const NODE_TYPE_ALIAS: u8 = 4;
+const NODE_CONST: u8 = 5;
+const NODE_STATIC: u8 = 6;
+const NODE_IMPL_FN: u8 = 7;
+
+const TAG_SCC_GROUP: u8 = 0x8F;
+const TAG_SCC_MEMBER: u8 = 0x8E;
+
+struct HashNode {
+    def_id: u32,
+    kind: u8,
+    item_idx: usize,
+    assoc_idx: usize,
+    body_idx: i64,
+}
+
+/// Result of crate-wide content hashing.
+pub struct CrateContentHashes {
+    /// Maps def_id (u64) -> entry index into `hashes` / `dep_hexes`.
+    hash_index: hashmap.HashMapU64U32,
+    /// 32-byte BLAKE3 hashes per hashed definition.
+    hashes: Vec<Vec<u8>>,
+    /// Direct dependency hex hashes per hashed definition.
+    dep_hexes: Vec<Vec<String>>,
+}
+
+impl CrateContentHashes {
+    pub fn empty() -> CrateContentHashes {
+        CrateContentHashes {
+            hash_index: hashmap.HashMapU64U32.with_capacity(8),
+            hashes: Vec.new(),
+            dep_hexes: Vec.new(),
+        }
+    }
+
+    pub fn get_hash(self: &Self, def_id: u32) -> Option<&Vec<u8>> {
+        match self.hash_index.get(def_id as u64) {
+            Option.Some(idx) => Option.Some(&self.hashes[idx as usize]),
+            Option.None => Option.None,
+        }
+    }
+
+    pub fn get_dep_hexes(self: &Self, def_id: u32) -> Vec<String> {
+        let mut out: Vec<String> = Vec.new();
+        match self.hash_index.get(def_id as u64) {
+            Option.Some(idx) => {
+                let src = &self.dep_hexes[idx as usize];
+                let mut i: usize = 0;
+                while i < src.len() {
+                    out.push(common.make_string(src[i].as_str()));
+                    i += 1;
+                }
+            }
+            Option.None => {}
+        }
+        out
+    }
+}
+
+/// Lexicographic comparison of two byte vectors: -1 if a < b, 0 if equal, 1 if a > b.
+fn cmp_bytes(a: &Vec<u8>, b: &Vec<u8>) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < min_len {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+        i += 1;
+    }
+    if a.len() < b.len() { return -1; }
+    if a.len() > b.len() { return 1; }
+    0
+}
+
+fn clone_bytes(src: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Iterative Tarjan's Strongly Connected Components algorithm.
+/// Returns SCCs in reverse topological order (callees / dependencies first).
+fn tarjan_sccs(num_nodes: usize, adj: &Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    let mut sccs: Vec<Vec<usize>> = Vec.new();
+    let mut index_of: Vec<i64> = Vec.with_capacity(num_nodes);
+    let mut lowlink: Vec<i64> = Vec.with_capacity(num_nodes);
+    let mut on_stack: Vec<bool> = Vec.with_capacity(num_nodes);
+    let mut i: usize = 0;
+    while i < num_nodes {
+        index_of.push(-1);
+        lowlink.push(0);
+        on_stack.push(false);
+        i += 1;
+    }
+
+    let mut next_index: i64 = 0;
+    let mut tarjan_stack: Vec<usize> = Vec.new();
+    // Explicit DFS call stack: parallel Vecs (node, next_edge_idx)
+    let mut call_node: Vec<usize> = Vec.new();
+    let mut call_edge: Vec<usize> = Vec.new();
+
+    let mut start: usize = 0;
+    while start < num_nodes {
+        if index_of[start] < 0 {
+            index_of[start] = next_index;
+            lowlink[start] = next_index;
+            next_index += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            call_node.push(start);
+            call_edge.push(0);
+
+            while call_node.len() > 0 {
+                let top = call_node.len() - 1;
+                let v = call_node[top];
+                let ei = call_edge[top];
+                if ei < adj[v].len() {
+                    let w = adj[v][ei];
+                    call_edge[top] = ei + 1;
+                    if index_of[w] < 0 {
+                        index_of[w] = next_index;
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_node.push(w);
+                        call_edge.push(0);
+                    } else if on_stack[w] {
+                        if index_of[w] < lowlink[v] {
+                            lowlink[v] = index_of[w];
+                        }
+                    }
+                } else {
+                    call_node.pop();
+                    call_edge.pop();
+                    if lowlink[v] == index_of[v] {
+                        let mut comp: Vec<usize> = Vec.new();
+                        let mut done = false;
+                        while !done {
+                            let w = tarjan_stack.pop().unwrap();
+                            on_stack[w] = false;
+                            comp.push(w);
+                            if w == v {
+                                done = true;
+                            }
+                        }
+                        sccs.push(comp);
+                    }
+                    if call_node.len() > 0 {
+                        let parent = call_node[call_node.len() - 1];
+                        if lowlink[v] < lowlink[parent] {
+                            lowlink[parent] = lowlink[v];
+                        }
+                    }
+                }
+            }
+        }
+        start += 1;
+    }
+
+    sccs
+}
+
+fn canonicalize_node(
+    node: &HashNode,
+    lower_result: &hir_lower_ctx.LowerResult,
+    refs: &canonical.DefRefEnv,
+) -> Vec<u8> {
+    let intern_opt = Option.Some(&lower_result.interner);
+    let item = &lower_result.items[node.item_idx].item;
+    if node.kind == NODE_FN {
+        match &item.kind {
+            &hir_item.ItemKind.Fn(ref fn_def) => {
+                if node.body_idx >= 0 {
+                    let body = &lower_result.bodies[node.body_idx as usize].body;
+                    return canonical.canonicalize_fn_body_with_refs(body, &fn_def.sig, refs, intern_opt);
+                }
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_IMPL_FN {
+        match &item.kind {
+            &hir_item.ItemKind.Impl(ref impl_def) => {
+                match &impl_def.items[node.assoc_idx] {
+                    &hir_item.AssocItem.Fn(ref assoc_fn) => {
+                        if node.body_idx >= 0 {
+                            let body = &lower_result.bodies[node.body_idx as usize].body;
+                            return canonical.canonicalize_fn_body_with_refs(body, &assoc_fn.sig, refs, intern_opt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_STRUCT {
+        match &item.kind {
+            &hir_item.ItemKind.Struct(ref s) => {
+                return canonical.canonicalize_struct_with_refs(s, refs, intern_opt);
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_ENUM {
+        match &item.kind {
+            &hir_item.ItemKind.Enum(ref e) => {
+                return canonical.canonicalize_enum_with_refs(e, refs, intern_opt);
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_EFFECT {
+        match &item.kind {
+            &hir_item.ItemKind.Effect(ref eff) => {
+                return canonical.canonicalize_effect_with_refs(eff, refs, intern_opt);
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_TYPE_ALIAS {
+        match &item.kind {
+            &hir_item.ItemKind.TypeAlias(ref ta) => {
+                return canonical.canonicalize_type_alias_with_refs(ta, refs);
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_CONST {
+        match &item.kind {
+            &hir_item.ItemKind.Const(ref c) => {
+                let bopt = if node.body_idx >= 0 {
+                    Option.Some(&lower_result.bodies[node.body_idx as usize].body)
+                } else {
+                    Option.None
+                };
+                return canonical.canonicalize_value_item_with_refs(false, false, c.ty, bopt, refs, intern_opt);
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_STATIC {
+        match &item.kind {
+            &hir_item.ItemKind.Static(ref s) => {
+                let bopt = if node.body_idx >= 0 {
+                    Option.Some(&lower_result.bodies[node.body_idx as usize].body)
+                } else {
+                    Option.None
+                };
+                return canonical.canonicalize_value_item_with_refs(true, s.mutable, s.ty, bopt, refs, intern_opt);
+            }
+            _ => {}
+        }
+    }
+    Vec.new()
+}
+
+fn collect_node_deps(
+    node: &HashNode,
+    lower_result: &hir_lower_ctx.LowerResult,
+    out: &mut Vec<u32>,
+) {
+    let item = &lower_result.items[node.item_idx].item;
+    if node.kind == NODE_FN {
+        match &item.kind {
+            &hir_item.ItemKind.Fn(ref fn_def) => {
+                if node.body_idx >= 0 {
+                    let body = &lower_result.bodies[node.body_idx as usize].body;
+                    canonical.collect_fn_deps(body, &fn_def.sig, out);
+                }
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_IMPL_FN {
+        match &item.kind {
+            &hir_item.ItemKind.Impl(ref impl_def) => {
+                match &impl_def.items[node.assoc_idx] {
+                    &hir_item.AssocItem.Fn(ref assoc_fn) => {
+                        if node.body_idx >= 0 {
+                            let body = &lower_result.bodies[node.body_idx as usize].body;
+                            canonical.collect_fn_deps(body, &assoc_fn.sig, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_STRUCT {
+        match &item.kind {
+            &hir_item.ItemKind.Struct(ref s) => { canonical.collect_struct_deps(s, out); }
+            _ => {}
+        }
+    } else if node.kind == NODE_ENUM {
+        match &item.kind {
+            &hir_item.ItemKind.Enum(ref e) => { canonical.collect_enum_deps(e, out); }
+            _ => {}
+        }
+    } else if node.kind == NODE_EFFECT {
+        match &item.kind {
+            &hir_item.ItemKind.Effect(ref eff) => { canonical.collect_effect_deps(eff, out); }
+            _ => {}
+        }
+    } else if node.kind == NODE_TYPE_ALIAS {
+        match &item.kind {
+            &hir_item.ItemKind.TypeAlias(ref ta) => { canonical.collect_type_deps(ta.ty, out); }
+            _ => {}
+        }
+    } else if node.kind == NODE_CONST {
+        match &item.kind {
+            &hir_item.ItemKind.Const(ref c) => {
+                canonical.collect_type_deps(c.ty, out);
+                if node.body_idx >= 0 {
+                    canonical.collect_expr_deps(&lower_result.bodies[node.body_idx as usize].body.expr, out);
+                }
+            }
+            _ => {}
+        }
+    } else if node.kind == NODE_STATIC {
+        match &item.kind {
+            &hir_item.ItemKind.Static(ref s) => {
+                canonical.collect_type_deps(s.ty, out);
+                if node.body_idx >= 0 {
+                    canonical.collect_expr_deps(&lower_result.bodies[node.body_idx as usize].body.expr, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn register_builtin_fallback_names(
+    lower_result: &hir_lower_ctx.LowerResult,
+    refs: &mut canonical.DefRefEnv,
+) {
+    // Builtin type DefIds
+    match &lower_result.builtin_string_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::String")); } &Option.None => {} }
+    match &lower_result.builtin_vec_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Vec")); } &Option.None => {} }
+    match &lower_result.builtin_option_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Option")); } &Option.None => {} }
+    match &lower_result.builtin_box_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Box")); } &Option.None => {} }
+    match &lower_result.builtin_hashmap_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::HashMap")); } &Option.None => {} }
+    match &lower_result.builtin_result_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Result")); } &Option.None => {} }
+    match &lower_result.builtin_frozen_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Frozen")); } &Option.None => {} }
+    match &lower_result.builtin_option_some_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Option::Some")); } &Option.None => {} }
+    match &lower_result.builtin_option_none_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Option::None")); } &Option.None => {} }
+    match &lower_result.builtin_result_ok_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Result::Ok")); } &Option.None => {} }
+    match &lower_result.builtin_result_err_def { &Option.Some(ref d) => { refs.insert_name(d.index, common.make_string("builtin::Result::Err")); } &Option.None => {} }
+
+    // Builtin function DefIds (println_int, Vec.new, etc.)
+    let mut bi: usize = 0;
+    while bi < lower_result.builtin_fn_defs.len() {
+        let entry = &lower_result.builtin_fn_defs[bi];
+        let mut nm = common.make_string("builtin::fn::");
+        nm.push_str(entry.runtime_name.as_str());
+        refs.insert_name(entry.def_id_index, nm);
+        bi += 1;
+    }
+
+    // Fallback names for items without bodies (externs, foreigns, traits, enum variants)
+    let mut ii: usize = 0;
+    while ii < lower_result.items.len() {
+        let it = &lower_result.items[ii].item;
+        match lower_result.interner.resolve(it.name.symbol) {
+            Option.Some(s) => {
+                refs.insert_name(it.def_id.index, common.make_string(s.as_str()));
+            }
+            Option.None => {}
+        }
+        match &it.kind {
+            &hir_item.ItemKind.Enum(ref e) => {
+                let parent_name = match lower_result.interner.resolve(it.name.symbol) {
+                    Option.Some(s) => common.make_string(s.as_str()),
+                    Option.None => common.make_string("enum"),
+                };
+                let mut vi: usize = 0;
+                while vi < e.variants.len() {
+                    let mut vname = common.make_string(parent_name.as_str());
+                    vname.push_str("::");
+                    match lower_result.interner.resolve(e.variants[vi].name.symbol) {
+                        Option.Some(vs) => { vname.push_str(vs.as_str()); }
+                        Option.None => {}
+                    }
+                    refs.insert_name(e.variants[vi].def_id.index, vname);
+                    vi += 1;
+                }
+            }
+            _ => {}
+        }
+        ii += 1;
+    }
+}
+
+/// Computes stable, DefId-independent 32-byte BLAKE3 content hashes for all
+/// definitions in the lowered crate using Tarjan's SCC algorithm and bottom-up
+/// Merkle-DAG reference substitution.
+pub fn hash_crate(lower_result: &hir_lower_ctx.LowerResult) -> CrateContentHashes {
+    let body_count = lower_result.bodies.len();
+    let item_count = lower_result.items.len();
+
+    // 1. Index BodyId -> index into lower_result.bodies for O(1) lookup.
+    let mut body_map = hashmap.HashMapU64U32.with_capacity(body_count + 16);
+    let mut bi: usize = 0;
+    while bi < body_count {
+        body_map.insert(lower_result.bodies[bi].body_id.index as u64, bi as u32);
+        bi += 1;
+    }
+
+    // 2. Collect all hashable nodes and map def_id -> node_idx.
+    let mut nodes: Vec<HashNode> = Vec.with_capacity(item_count + 16);
+    let mut def_to_node = hashmap.HashMapU64U32.with_capacity(item_count * 2 + 16);
+    // Also map enum variant DefId -> parent enum node_idx so references to
+    // variants create a dependency edge on the owning enum and resolve to its hash.
+    let mut variant_to_enum_def = hashmap.HashMapU64U32.with_capacity(64);
+
+    let mut ii: usize = 0;
+    while ii < item_count {
+        let item = &lower_result.items[ii].item;
+        let def_id = item.def_id.index;
+        match &item.kind {
+            &hir_item.ItemKind.Fn(ref fn_def) => {
+                match &fn_def.body_id {
+                    &Option.Some(ref bid) => {
+                        match body_map.get(bid.index as u64) {
+                            Option.Some(bidx) => {
+                                let nidx = nodes.len() as u32;
+                                nodes.push(HashNode {
+                                    def_id: def_id,
+                                    kind: NODE_FN,
+                                    item_idx: ii,
+                                    assoc_idx: 0,
+                                    body_idx: bidx as i64,
+                                });
+                                def_to_node.insert(def_id as u64, nidx);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    &Option.None => {}
+                }
+            }
+            &hir_item.ItemKind.Impl(ref impl_def) => {
+                let mut ai: usize = 0;
+                while ai < impl_def.items.len() {
+                    match &impl_def.items[ai] {
+                        &hir_item.AssocItem.Fn(ref assoc_fn) => {
+                            match &assoc_fn.body_id {
+                                &Option.Some(ref bid) => {
+                                    match body_map.get(bid.index as u64) {
+                                        Option.Some(bidx) => {
+                                            let nidx = nodes.len() as u32;
+                                            nodes.push(HashNode {
+                                                def_id: assoc_fn.def_id.index,
+                                                kind: NODE_IMPL_FN,
+                                                item_idx: ii,
+                                                assoc_idx: ai,
+                                                body_idx: bidx as i64,
+                                            });
+                                            def_to_node.insert(assoc_fn.def_id.index as u64, nidx);
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                                &Option.None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    ai += 1;
+                }
+            }
+            &hir_item.ItemKind.Struct(_) => {
+                let nidx = nodes.len() as u32;
+                nodes.push(HashNode { def_id: def_id, kind: NODE_STRUCT, item_idx: ii, assoc_idx: 0, body_idx: -1 });
+                def_to_node.insert(def_id as u64, nidx);
+            }
+            &hir_item.ItemKind.Enum(ref e) => {
+                let nidx = nodes.len() as u32;
+                nodes.push(HashNode { def_id: def_id, kind: NODE_ENUM, item_idx: ii, assoc_idx: 0, body_idx: -1 });
+                def_to_node.insert(def_id as u64, nidx);
+                let mut vi: usize = 0;
+                while vi < e.variants.len() {
+                    variant_to_enum_def.insert(e.variants[vi].def_id.index as u64, def_id);
+                    vi += 1;
+                }
+            }
+            &hir_item.ItemKind.Effect(_) => {
+                let nidx = nodes.len() as u32;
+                nodes.push(HashNode { def_id: def_id, kind: NODE_EFFECT, item_idx: ii, assoc_idx: 0, body_idx: -1 });
+                def_to_node.insert(def_id as u64, nidx);
+            }
+            &hir_item.ItemKind.TypeAlias(_) => {
+                let nidx = nodes.len() as u32;
+                nodes.push(HashNode { def_id: def_id, kind: NODE_TYPE_ALIAS, item_idx: ii, assoc_idx: 0, body_idx: -1 });
+                def_to_node.insert(def_id as u64, nidx);
+            }
+            &hir_item.ItemKind.Const(ref c) => {
+                let bidx: i64 = match body_map.get(c.body_id.index as u64) {
+                    Option.Some(idx) => idx as i64,
+                    Option.None => -1,
+                };
+                let nidx = nodes.len() as u32;
+                nodes.push(HashNode { def_id: def_id, kind: NODE_CONST, item_idx: ii, assoc_idx: 0, body_idx: bidx });
+                def_to_node.insert(def_id as u64, nidx);
+            }
+            &hir_item.ItemKind.Static(ref s) => {
+                let bidx: i64 = match body_map.get(s.body_id.index as u64) {
+                    Option.Some(idx) => idx as i64,
+                    Option.None => -1,
+                };
+                let nidx = nodes.len() as u32;
+                nodes.push(HashNode { def_id: def_id, kind: NODE_STATIC, item_idx: ii, assoc_idx: 0, body_idx: bidx });
+                def_to_node.insert(def_id as u64, nidx);
+            }
+            _ => {}
+        }
+        ii += 1;
+    }
+
+    let num_nodes = nodes.len();
+
+    // 3. Build dependency adjacency lists (intra-crate edges between hashable nodes).
+    let mut adj: Vec<Vec<usize>> = Vec.with_capacity(num_nodes);
+    let mut raw_deps: Vec<Vec<u32>> = Vec.with_capacity(num_nodes);
+    let mut has_self_edge: Vec<bool> = Vec.with_capacity(num_nodes);
+    let mut ni: usize = 0;
+    while ni < num_nodes {
+        let mut deps_raw: Vec<u32> = Vec.new();
+        collect_node_deps(&nodes[ni], lower_result, &mut deps_raw);
+        let mut edges: Vec<usize> = Vec.new();
+        let mut self_loop = false;
+        let mut di: usize = 0;
+        while di < deps_raw.len() {
+            let mut dep_def = deps_raw[di];
+            // Remap enum variant refs to their parent enum DefId for edge tracking
+            match variant_to_enum_def.get(dep_def as u64) {
+                Option.Some(enum_def) => { dep_def = enum_def; }
+                Option.None => {}
+            }
+            match def_to_node.get(dep_def as u64) {
+                Option.Some(target_u32) => {
+                    let target = target_u32 as usize;
+                    if target == ni {
+                        self_loop = true;
+                    } else {
+                        // Deduplicate edges
+                        let mut dup = false;
+                        let mut ej: usize = 0;
+                        while ej < edges.len() {
+                            if edges[ej] == target { dup = true; }
+                            ej += 1;
+                        }
+                        if !dup {
+                            edges.push(target);
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+            di += 1;
+        }
+        adj.push(edges);
+        raw_deps.push(deps_raw);
+        has_self_edge.push(self_loop);
+        ni += 1;
+    }
+
+    // 4. Compute SCCs in reverse topological order (dependencies first).
+    let sccs = tarjan_sccs(num_nodes, &adj);
+
+    // 5. Populate DefRefEnv with stable fallback names and hash SCCs bottom-up.
+    let mut refs = canonical.DefRefEnv.with_capacity(num_nodes * 2 + 64);
+    register_builtin_fallback_names(lower_result, &mut refs);
+
+    let mut out_hashes = CrateContentHashes {
+        hash_index: hashmap.HashMapU64U32.with_capacity(num_nodes * 2 + 16),
+        hashes: Vec.with_capacity(num_nodes),
+        dep_hexes: Vec.with_capacity(num_nodes),
+    };
+
+    let mut si: usize = 0;
+    while si < sccs.len() {
+        let comp = &sccs[si];
+        if comp.len() == 1 && !has_self_edge[comp[0]] {
+            // Acyclic singleton: all dependencies are already hashed in `refs`.
+            let u = comp[0];
+            let canon_bytes = canonicalize_node(&nodes[u], lower_result, &refs);
+            let h = blake3(&canon_bytes);
+            let h_copy = clone_bytes(&h);
+            refs.insert_hash(nodes[u].def_id, h_copy);
+
+            // If this node is an enum, also derive per-variant hashes so variant
+            // Path/Pattern refs resolve to stable 32-byte hashes rather than raw names.
+            if nodes[u].kind == NODE_ENUM {
+                match &lower_result.items[nodes[u].item_idx].item.kind {
+                    &hir_item.ItemKind.Enum(ref e) => {
+                        let mut vi: usize = 0;
+                        while vi < e.variants.len() {
+                            let mut vb = canonical.CanonicalBuilder.new();
+                            vb.tag(0x8D);
+                            vb.bytes_raw(&h);
+                            vb.u32_val(e.variants[vi].discriminant);
+                            let vh = blake3(vb.finish());
+                            refs.insert_hash(e.variants[vi].def_id.index, vh);
+                            vi += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let eidx = out_hashes.hashes.len() as u32;
+            out_hashes.hashes.push(h);
+            out_hashes.dep_hexes.push(Vec.new());
+            out_hashes.hash_index.insert(nodes[u].def_id as u64, eidx);
+        } else {
+            // Self-recursive or mutually recursive SCC:
+            // Step A: compute permutation-invariant structural sort keys with all
+            //         intra-SCC references erased to canonical sentinel 0.
+            refs.clear_scc();
+            refs.erase_scc_pos = true;
+            let mut mi: usize = 0;
+            while mi < comp.len() {
+                refs.set_scc_pos(nodes[comp[mi]].def_id, 0u32);
+                mi += 1;
+            }
+            let mut keys: Vec<Vec<u8>> = Vec.with_capacity(comp.len());
+            let mut order: Vec<usize> = Vec.with_capacity(comp.len());
+            mi = 0;
+            while mi < comp.len() {
+                let u = comp[mi];
+                let erased_bytes = canonicalize_node(&nodes[u], lower_result, &refs);
+                keys.push(blake3(&erased_bytes));
+                order.push(mi);
+                mi += 1;
+            }
+            // Insertion sort `order` by lexicographic key (SCC sizes are small).
+            let mut oi: usize = 1;
+            while oi < order.len() {
+                let cur_idx = order[oi];
+                let mut j: usize = oi;
+                while j > 0 && cmp_bytes(&keys[cur_idx], &keys[order[j - 1]]) < 0 {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = cur_idx;
+                oi += 1;
+            }
+
+            // Step B: assign canonical cycle positions 0..k-1 and hash the combined SCC.
+            refs.clear_scc();
+            refs.erase_scc_pos = false;
+            oi = 0;
+            while oi < order.len() {
+                let u = comp[order[oi]];
+                refs.set_scc_pos(nodes[u].def_id, oi as u32);
+                oi += 1;
+            }
+
+            let mut grp = canonical.CanonicalBuilder.new();
+            grp.tag(TAG_SCC_GROUP);
+            grp.usize_val(order.len());
+            oi = 0;
+            while oi < order.len() {
+                let u = comp[order[oi]];
+                let member_bytes = canonicalize_node(&nodes[u], lower_result, &refs);
+                grp.usize_val(member_bytes.len());
+                grp.bytes_raw(&member_bytes);
+                oi += 1;
+            }
+            let scc_hash = blake3(grp.finish());
+
+            // Step C: derive each member's unique 32-byte hash from (scc_hash, pos).
+            oi = 0;
+            while oi < order.len() {
+                let u = comp[order[oi]];
+                let mut mb = canonical.CanonicalBuilder.new();
+                mb.tag(TAG_SCC_MEMBER);
+                mb.bytes_raw(&scc_hash);
+                mb.u32_val(oi as u32);
+                let mh = blake3(mb.finish());
+                let mh_copy = clone_bytes(&mh);
+                refs.insert_hash(nodes[u].def_id, mh_copy);
+
+                if nodes[u].kind == NODE_ENUM {
+                    match &lower_result.items[nodes[u].item_idx].item.kind {
+                        &hir_item.ItemKind.Enum(ref e) => {
+                            let mut vi: usize = 0;
+                            while vi < e.variants.len() {
+                                let mut vb = canonical.CanonicalBuilder.new();
+                                vb.tag(0x8D);
+                                vb.bytes_raw(&mh);
+                                vb.u32_val(e.variants[vi].discriminant);
+                                let vh = blake3(vb.finish());
+                                refs.insert_hash(e.variants[vi].def_id.index, vh);
+                                vi += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let eidx = out_hashes.hashes.len() as u32;
+                out_hashes.hashes.push(mh);
+                out_hashes.dep_hexes.push(Vec.new());
+                out_hashes.hash_index.insert(nodes[u].def_id as u64, eidx);
+                oi += 1;
+            }
+            refs.clear_scc();
+        }
+        si += 1;
+    }
+
+    // 6. Populate deduplicated direct dependency hex hashes for codebase storage.
+    ni = 0;
+    while ni < num_nodes {
+        let my_def = nodes[ni].def_id;
+        match out_hashes.hash_index.get(my_def as u64) {
+            Option.Some(my_idx) => {
+                let mut deps_out: Vec<String> = Vec.new();
+                let mut di: usize = 0;
+                while di < raw_deps[ni].len() {
+                    let dep_def = raw_deps[ni][di];
+                    if dep_def != my_def {
+                        match refs.get_hash(dep_def) {
+                            Option.Some(dh) => {
+                                let dhex = hash_to_hex(dh);
+                                let mut exists = false;
+                                let mut k: usize = 0;
+                                while k < deps_out.len() {
+                                    if deps_out[k].as_str() == dhex.as_str() { exists = true; }
+                                    k += 1;
+                                }
+                                if !exists {
+                                    deps_out.push(dhex);
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    di += 1;
+                }
+                out_hashes.dep_hexes[my_idx as usize] = deps_out;
+            }
+            Option.None => {}
+        }
+        ni += 1;
+    }
+
+    out_hashes
 }

@@ -1,0 +1,55 @@
+// Test: GAP-11 content-addressed hashing coverage (structs, enums, recursion, mutual recursion).
+// EXPECT: 42
+// EXPECT: 1
+// EXPECT: 0
+// EXPECT: 15
+
+struct Pair {
+    first: i32,
+    second: i32,
+}
+
+enum Op {
+    Add,
+    Sub,
+}
+
+fn apply_op(op: Op, p: Pair) -> i32 {
+    match op {
+        Op.Add => p.first + p.second,
+        Op.Sub => p.first - p.second,
+    }
+}
+
+fn is_even(n: i32) -> i32 {
+    if n == 0 {
+        1
+    } else {
+        is_odd(n - 1)
+    }
+}
+
+fn is_odd(n: i32) -> i32 {
+    if n == 0 {
+        0
+    } else {
+        is_even(n - 1)
+    }
+}
+
+fn sum_to(n: i32) -> i32 {
+    if n <= 0 {
+        0
+    } else {
+        n + sum_to(n - 1)
+    }
+}
+
+fn main() -> i32 {
+    let p = Pair { first: 50, second: 8 };
+    println_int(apply_op(Op.Sub, p));
+    println_int(is_even(10));
+    println_int(is_odd(10));
+    println_int(sum_to(5));
+    0
+}
