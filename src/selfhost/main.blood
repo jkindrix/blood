@@ -2934,6 +2934,14 @@ fn codegen_pass2(
     let mut t_codegen_total: u64 = 0;
     let mut t_cache_check_total: u64 = 0;
 
+    // Compute DefId-independent crate content hashes once when per-function
+    // incremental caching is active (split-modules without --no-cache).
+    let crate_hashes = if args.split_modules && !args.no_cache {
+        content_hash.hash_crate(lower_result)
+    } else {
+        content_hash.CrateContentHashes.empty()
+    };
+
     for i in 0usize..total_items {
         let work = &worklist.items[i];
 
@@ -2961,11 +2969,9 @@ fn codegen_pass2(
         // reuse the cached IR fragment instead of re-doing MIR lowering + codegen.
         let t_cache_start = blood_clock_millis();
         if args.split_modules && !args.no_cache {
-            let fn_sig_opt = find_fn_sig_for_body(&lower_result.items, body_entry.body_id);
-            match &fn_sig_opt {
-                &Option.Some(ref sig) => {
-                    let hash = content_hash.hash_fn_body(hir_body, sig);
-                    let hex = content_hash.hash_to_hex(&hash);
+            match crate_hashes.get_hash(work.def_id.index) {
+                Option.Some(hash) => {
+                    let hex = content_hash.hash_to_hex(hash);
                     let mut cache_dir = main_helpers.strip_filename(output_path);
                     cache_dir.push_str("/.content_hashes");
                     let mut hash_path = common.make_string(cache_dir.as_str());
@@ -2986,7 +2992,7 @@ fn codegen_pass2(
                         }
                     }
                 }
-                &Option.None => {}
+                Option.None => {}
             }
         }
 
@@ -3391,11 +3397,9 @@ fn codegen_pass2(
         // Save per-function content hash + IR to cache (for future skip)
         let t_cache_save_start = blood_clock_millis();
         if args.split_modules && !args.no_cache {
-            let fn_sig_opt2 = find_fn_sig_for_body(&lower_result.items, body_entry.body_id);
-            match &fn_sig_opt2 {
-                &Option.Some(ref sig) => {
-                    let hash = content_hash.hash_fn_body(hir_body, sig);
-                    let hex = content_hash.hash_to_hex(&hash);
+            match crate_hashes.get_hash(work.def_id.index) {
+                Option.Some(hash) => {
+                    let hex = content_hash.hash_to_hex(hash);
                     let mut cache_dir = main_helpers.strip_filename(output_path);
                     cache_dir.push_str("/.content_hashes");
                     main_helpers.ensure_dir(cache_dir.as_str());
@@ -3410,7 +3414,7 @@ fn codegen_pass2(
                     ir_path.push_str(".ir");
                     file_write_string(ir_path.as_str(), combined_ir.as_str());
                 }
-                &Option.None => {}
+                Option.None => {}
             }
         }
         t_cache_check_total += blood_clock_millis() - t_cache_save_start;
@@ -5994,27 +5998,28 @@ fn compile_monomorphized_bodies(
     region_destroy(mono_mir_region);
 }
 
-/// Emits content hashes for all function bodies. Prints hash-to-name mappings,
-/// saves per-function .hash files, and optionally stores definitions in the codebase.
+/// Emits content hashes for all function bodies using crate-wide Tarjan SCC +
+/// Merkle-DAG reference substitution (GAP-11 / Pillar 2). Prints hash-to-name
+/// mappings, saves per-function .hash files, and optionally stores definitions
+/// and their dependency hashes in the codebase.
 fn emit_content_hashes(
     lower_result: &hir_lower_ctx.LowerResult,
     expanded_source: &str,
     output_path: &str,
     store_codebase: bool,
 ) {
+    let crate_hashes = content_hash.hash_crate(lower_result);
     eprint_str("\n  Content hashes:\n");
-    for hi in 0usize..lower_result.bodies.len() {
-        let body_entry = &lower_result.bodies[hi];
-        // Find matching fn item for this body
-        for hj in 0usize..lower_result.items.len() {
-            match &lower_result.items[hj].item.kind {
-                &hir_item.ItemKind.Fn(ref fn_def) => {
-                    match &fn_def.body_id {
-                        &Option.Some(ref bid) => {
-                            if bid.index == body_entry.body_id.index {
-                                let hash = content_hash.hash_fn_body(&body_entry.body, &fn_def.sig);
-                                let hex = content_hash.hash_to_hex(&hash);
-                                let def_name = match lower_result.interner.resolve(lower_result.items[hj].item.name.symbol) {
+    for hj in 0usize..lower_result.items.len() {
+        let item = &lower_result.items[hj].item;
+        match &item.kind {
+            &hir_item.ItemKind.Fn(ref fn_def) => {
+                match &fn_def.body_id {
+                    &Option.Some(_) => {
+                        match crate_hashes.get_hash(item.def_id.index) {
+                            Option.Some(hash) => {
+                                let hex = content_hash.hash_to_hex(hash);
+                                let def_name = match lower_result.interner.resolve(item.name.symbol) {
                                     Option.Some(n) => common.make_string(n.as_str()),
                                     Option.None => common.make_string("unknown"),
                                 };
@@ -6050,13 +6055,13 @@ fn emit_content_hashes(
                                 if store_codebase {
                                     let cb = default_codebase_path();
                                     codebase.init_codebase(cb.as_str());
-                                    let fn_name = match lower_result.interner.resolve(lower_result.items[hj].item.name.symbol) {
+                                    let fn_name = match lower_result.interner.resolve(item.name.symbol) {
                                         Option.Some(s) => common.make_string(s.as_str()),
                                         Option.None => common.make_string("unknown"),
                                     };
-                                    let deps: Vec<String> = Vec.new();
+                                    let deps = crate_hashes.get_dep_hexes(item.def_id.index);
                                     // Extract function source text from the expanded source using span
-                                    let item_span = lower_result.items[hj].item.span;
+                                    let item_span = item.span;
                                     let src_bytes = expanded_source.as_bytes();
                                     let mut fn_source = String.new();
                                     let end = if item_span.end <= src_bytes.len() { item_span.end } else { src_bytes.len() };
@@ -6073,12 +6078,13 @@ fn emit_content_hashes(
                                     codebase.add_name(cb.as_str(), rec.name.as_str(), hex.as_str());
                                 }
                             }
+                            Option.None => {}
                         }
-                        &Option.None => {}
                     }
+                    &Option.None => {}
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 }

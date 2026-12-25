@@ -6,7 +6,14 @@ module blood.canonical;
 // Alpha-equivalent definitions (same structure, different variable names)
 // produce identical canonical forms via de Bruijn indexing.
 //
-// Used by content-addressing (Pillar 2): hash(canonical(def)) = identity.
+// Content-addressed reference substitution (GAP-11 / Pillar 2):
+// References to other definitions (functions, structs, enums, effects, consts,
+// statics, type aliases) are encoded via `DefRefEnv` as:
+//   - TAG_DEF_SCC_REF   + canonical cycle index (for self/mutual recursion),
+//   - TAG_DEF_HASH_REF  + 32-byte BLAKE3 hash   (for acyclic dependencies),
+//   - TAG_DEF_NAMED_REF + resolved string name  (for builtins / externs),
+// eliminating sensitivity to compiler-assigned DefId indices and interner
+// insertion order.
 
 mod common;
 mod hir_def;
@@ -14,6 +21,8 @@ mod hir_ty;
 mod hir_expr;
 mod hir_item;
 mod type_intern;
+mod interner;
+mod hashmap;
 
 // ============================================================
 // De Bruijn Environment
@@ -41,6 +50,13 @@ impl DeBruijnEnv {
         }
     }
 
+    /// Truncate stack back to a saved scope depth.
+    pub fn pop_to(self: &mut Self, saved_depth: usize) {
+        while self.stack.len() > saved_depth {
+            self.stack.pop();
+        }
+    }
+
     /// Look up a LocalId's de Bruijn index (0 = innermost).
     pub fn lookup(self: &Self, local_id: u32) -> Option<u32> {
         let mut i: usize = self.stack.len();
@@ -55,6 +71,90 @@ impl DeBruijnEnv {
 
     pub fn depth(self: &Self) -> usize {
         self.stack.len()
+    }
+}
+
+// ============================================================
+// Content-Addressed Reference Environment (GAP-11)
+// ============================================================
+
+/// Maps referenced DefIds to their resolved 32-byte BLAKE3 content hashes,
+/// canonical intra-SCC cycle positions, or stable builtin/extern names.
+pub struct DefRefEnv {
+    /// Maps def_id.index (u64) -> index into `resolved_hashes`.
+    hash_index: hashmap.HashMapU64U32,
+    /// Stored 32-byte BLAKE3 content hashes for already-hashed definitions.
+    resolved_hashes: Vec<Vec<u8>>,
+    /// Maps def_id.index (u64) -> canonical cycle position (0..k-1) within active SCC.
+    scc_pos: hashmap.HashMapU64U32,
+    /// When true, all active SCC members encode position 0 (used to compute
+    /// permutation-invariant structural sort keys for mutual recursion).
+    pub erase_scc_pos: bool,
+    /// Maps def_id.index (u64) -> index into `fallback_names` (builtins/externs).
+    name_index: hashmap.HashMapU64U32,
+    /// Stable string names for builtins / extern definitions without local bodies.
+    fallback_names: Vec<String>,
+}
+
+impl DefRefEnv {
+    pub fn empty() -> DefRefEnv {
+        DefRefEnv {
+            hash_index: hashmap.HashMapU64U32.with_capacity(8),
+            resolved_hashes: Vec.new(),
+            scc_pos: hashmap.HashMapU64U32.with_capacity(8),
+            erase_scc_pos: false,
+            name_index: hashmap.HashMapU64U32.with_capacity(8),
+            fallback_names: Vec.new(),
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> DefRefEnv {
+        DefRefEnv {
+            hash_index: hashmap.HashMapU64U32.with_capacity(cap),
+            resolved_hashes: Vec.with_capacity(cap),
+            scc_pos: hashmap.HashMapU64U32.with_capacity(16),
+            erase_scc_pos: false,
+            name_index: hashmap.HashMapU64U32.with_capacity(cap),
+            fallback_names: Vec.with_capacity(cap),
+        }
+    }
+
+    /// Records the final 32-byte BLAKE3 hash for a definition.
+    pub fn insert_hash(self: &mut Self, def_id: u32, hash: Vec<u8>) {
+        let idx = self.resolved_hashes.len() as u32;
+        self.resolved_hashes.push(hash);
+        self.hash_index.insert(def_id as u64, idx);
+    }
+
+    /// Looks up a previously resolved 32-byte hash for `def_id`.
+    pub fn get_hash(self: &Self, def_id: u32) -> Option<&Vec<u8>> {
+        match self.hash_index.get(def_id as u64) {
+            Option.Some(idx) => Option.Some(&self.resolved_hashes[idx as usize]),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Registers a stable fallback name for a builtin or extern DefId.
+    pub fn insert_name(self: &mut Self, def_id: u32, name: String) {
+        match self.name_index.get(def_id as u64) {
+            Option.Some(_) => {}
+            Option.None => {
+                let idx = self.fallback_names.len() as u32;
+                self.fallback_names.push(name);
+                self.name_index.insert(def_id as u64, idx);
+            }
+        }
+    }
+
+    /// Clears the active SCC cycle map.
+    pub fn clear_scc(self: &mut Self) {
+        self.scc_pos = hashmap.HashMapU64U32.with_capacity(8);
+        self.erase_scc_pos = false;
+    }
+
+    /// Assigns a canonical cycle index to an active SCC member.
+    pub fn set_scc_pos(self: &mut Self, def_id: u32, pos: u32) {
+        self.scc_pos.insert(def_id as u64, pos);
     }
 }
 
@@ -80,15 +180,15 @@ impl CanonicalBuilder {
     }
 
     pub fn u32_val(self: &mut Self, v: u32) {
-        self.bytes.push((v & 0xFF) as u8);
-        self.bytes.push(((v >> 8) & 0xFF) as u8);
-        self.bytes.push(((v >> 16) & 0xFF) as u8);
-        self.bytes.push(((v >> 24) & 0xFF) as u8);
+        self.bytes.push((v & 0xFFu32) as u8);
+        self.bytes.push(((v >> 8u32) & 0xFFu32) as u8);
+        self.bytes.push(((v >> 16u32) & 0xFFu32) as u8);
+        self.bytes.push(((v >> 24u32) & 0xFFu32) as u8);
     }
 
     pub fn u64_val(self: &mut Self, v: u64) {
         self.u32_val(v as u32);
-        self.u32_val((v >> 32) as u32);
+        self.u32_val((v >> 32u64) as u32);
     }
 
     pub fn i64_val(self: &mut Self, v: i64) {
@@ -99,19 +199,27 @@ impl CanonicalBuilder {
         self.u32_val(v as u32);
     }
 
-    pub fn string_val(self: &mut Self, s: &String) {
-        // Hash by string length + content hash (FNV-1a) to avoid byte-level issues
-        let len: usize = s.len();
-        self.usize_val(len);
-        // Use FNV-1a hash of the string content as a compact representation
-        let mut hash: u64 = 14695981039346656037;
+    pub fn bytes_raw(self: &mut Self, data: &Vec<u8>) {
         let mut i: usize = 0;
-        while i < len {
-            hash = hash ^ (s.as_bytes()[i] as u64);
-            hash = hash * 1099511628211;
+        while i < data.len() {
+            self.bytes.push(data[i]);
             i += 1;
         }
-        self.u64_val(hash);
+    }
+
+    pub fn str_bytes(self: &mut Self, s: &str) {
+        let sbytes = s.as_bytes();
+        let len: usize = sbytes.len();
+        self.usize_val(len);
+        let mut i: usize = 0;
+        while i < len {
+            self.bytes.push(sbytes[i]);
+            i += 1;
+        }
+    }
+
+    pub fn string_val(self: &mut Self, s: &String) {
+        self.str_bytes(s.as_str());
     }
 
     pub fn finish(self: &Self) -> &Vec<u8> {
@@ -160,13 +268,15 @@ const TAG_FOR_ITER: u8 = 0x27;
 const TAG_UNSAFE: u8 = 0x28;
 const TAG_ARRAY_LIST: u8 = 0x29;
 const TAG_ASSIGN_OP: u8 = 0x2A;
-// TAG_ADDR_OF (0x2B) removed — AddrOf variant deleted
 const TAG_WHILE: u8 = 0x2C;
 const TAG_UNCHECKED: u8 = 0x2D;
 const TAG_HEAP: u8 = 0x2E;
 const TAG_STACK: u8 = 0x2F;
 const TAG_CLOSURE: u8 = 0x30;
 const TAG_INT_EXPR: u8 = 0x31;
+const TAG_TRY: u8 = 0x32;
+const TAG_LITERAL_CHAR: u8 = 0x33;
+const TAG_LITERAL_BYTES: u8 = 0x34;
 const TAG_ERROR: u8 = 0xFF;
 
 const TAG_TYPE_PRIM: u8 = 0x40;
@@ -178,20 +288,91 @@ const TAG_TYPE_ARRAY: u8 = 0x45;
 const TAG_TYPE_INFER: u8 = 0x46;
 const TAG_TYPE_PARAM: u8 = 0x47;
 const TAG_TYPE_NEVER: u8 = 0x48;
+const TAG_TYPE_SLICE: u8 = 0x49;
+const TAG_TYPE_PTR: u8 = 0x4A;
 
 const TAG_FN_ITEM: u8 = 0x80;
+const TAG_DEF_SCC_REF: u8 = 0x81;
+const TAG_DEF_HASH_REF: u8 = 0x82;
+const TAG_DEF_NAMED_REF: u8 = 0x83;
+const TAG_DEF_RAW_ID: u8 = 0x84;
+const TAG_STRUCT_ITEM: u8 = 0x85;
+const TAG_ENUM_ITEM: u8 = 0x86;
+const TAG_EFFECT_ITEM: u8 = 0x87;
+const TAG_TYPE_ALIAS_ITEM: u8 = 0x88;
+const TAG_CONST_ITEM: u8 = 0x89;
+const TAG_STATIC_ITEM: u8 = 0x8A;
+
+// ============================================================
+// Stable DefId & Symbol Emission Helpers
+// ============================================================
+
+fn emit_def_ref(b: &mut CanonicalBuilder, def_id: u32, refs: &DefRefEnv) {
+    match refs.scc_pos.get(def_id as u64) {
+        Option.Some(pos) => {
+            b.tag(TAG_DEF_SCC_REF);
+            if refs.erase_scc_pos {
+                b.u32_val(0u32);
+            } else {
+                b.u32_val(pos);
+            }
+            return;
+        }
+        Option.None => {}
+    }
+    match refs.hash_index.get(def_id as u64) {
+        Option.Some(hidx) => {
+            b.tag(TAG_DEF_HASH_REF);
+            b.bytes_raw(&refs.resolved_hashes[hidx as usize]);
+            return;
+        }
+        Option.None => {}
+    }
+    match refs.name_index.get(def_id as u64) {
+        Option.Some(nidx) => {
+            b.tag(TAG_DEF_NAMED_REF);
+            b.string_val(&refs.fallback_names[nidx as usize]);
+            return;
+        }
+        Option.None => {}
+    }
+    b.tag(TAG_DEF_RAW_ID);
+    b.u32_val(def_id);
+}
+
+fn emit_symbol(b: &mut CanonicalBuilder, sym: common.Symbol, str_interner: Option<&interner.StringInterner>) {
+    match str_interner {
+        Option.Some(intern) => {
+            match intern.resolve(sym) {
+                Option.Some(s) => {
+                    b.u8_val(1u8);
+                    b.string_val(s);
+                    return;
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    b.u8_val(0u8);
+    b.u32_val(sym.index);
+}
 
 // ============================================================
 // Type Canonicalization
 // ============================================================
 
 pub fn canonicalize_type(b: &mut CanonicalBuilder, ty: type_intern.TyId) {
-    let interner = type_intern.type_interner();
-    let kind = interner.get(ty);
+    let empty_refs = DefRefEnv.empty();
+    canonicalize_type_with_refs(b, ty, &empty_refs);
+}
+
+pub fn canonicalize_type_with_refs(b: &mut CanonicalBuilder, ty: type_intern.TyId, refs: &DefRefEnv) {
+    let interner_ref = type_intern.type_interner();
+    let kind = interner_ref.get(ty);
     match kind {
         &type_intern.InternedTypeKind.Primitive(ref prim) => {
             b.tag(TAG_TYPE_PRIM);
-            // Encode primitive kind as a u8 tag
             match prim {
                 &hir_ty.PrimitiveTy.Bool => { b.u8_val(0); }
                 &hir_ty.PrimitiveTy.I8 => { b.u8_val(1); }
@@ -215,41 +396,53 @@ pub fn canonicalize_type(b: &mut CanonicalBuilder, ty: type_intern.TyId) {
         }
         &type_intern.InternedTypeKind.Adt { ref def_id, args } => {
             b.tag(TAG_TYPE_ADT);
-            b.u32_val(def_id.index);
-            let num_args = interner.ty_list_len(args);
+            emit_def_ref(b, def_id.index, refs);
+            let num_args = interner_ref.ty_list_len(args);
             b.usize_val(num_args);
             let mut i: usize = 0;
             while i < num_args {
-                canonicalize_type(b, interner.get_ty_list_element(args, i));
+                canonicalize_type_with_refs(b, interner_ref.get_ty_list_element(args, i), refs);
                 i += 1;
             }
         }
         &type_intern.InternedTypeKind.Ref { inner, mutable } => {
             b.tag(TAG_TYPE_REF);
             b.u8_val(if mutable { 1 } else { 0 });
-            canonicalize_type(b, inner);
+            canonicalize_type_with_refs(b, inner, refs);
+        }
+        &type_intern.InternedTypeKind.Ptr { inner, mutable } => {
+            b.tag(TAG_TYPE_PTR);
+            b.u8_val(if mutable { 1 } else { 0 });
+            canonicalize_type_with_refs(b, inner, refs);
+        }
+        &type_intern.InternedTypeKind.Slice { element } => {
+            b.tag(TAG_TYPE_SLICE);
+            canonicalize_type_with_refs(b, element, refs);
         }
         &type_intern.InternedTypeKind.Fn { params, ret, effects: _ } => {
             b.tag(TAG_TYPE_FN);
-            let num_params = interner.ty_list_len(params);
+            let num_params = interner_ref.ty_list_len(params);
             b.usize_val(num_params);
             let mut i: usize = 0;
             while i < num_params {
-                canonicalize_type(b, interner.get_ty_list_element(params, i));
+                canonicalize_type_with_refs(b, interner_ref.get_ty_list_element(params, i), refs);
                 i += 1;
             }
-            canonicalize_type(b, ret);
+            canonicalize_type_with_refs(b, ret, refs);
         }
         &type_intern.InternedTypeKind.Tuple(elems) => {
             b.tag(TAG_TYPE_TUPLE);
-            let n = interner.ty_list_len(elems);
+            let n = interner_ref.ty_list_len(elems);
             b.usize_val(n);
             let mut i: usize = 0;
-            while i < n { canonicalize_type(b, interner.get_ty_list_element(elems, i)); i += 1; }
+            while i < n {
+                canonicalize_type_with_refs(b, interner_ref.get_ty_list_element(elems, i), refs);
+                i += 1;
+            }
         }
         &type_intern.InternedTypeKind.Array { element, size } => {
             b.tag(TAG_TYPE_ARRAY);
-            canonicalize_type(b, element);
+            canonicalize_type_with_refs(b, element, refs);
             b.u64_val(size);
         }
         &type_intern.InternedTypeKind.Infer(_) => { b.tag(TAG_TYPE_INFER); }
@@ -263,35 +456,58 @@ pub fn canonicalize_type(b: &mut CanonicalBuilder, ty: type_intern.TyId) {
 }
 
 // ============================================================
+// Literal Canonicalization
+// ============================================================
+
+fn canonicalize_literal(b: &mut CanonicalBuilder, lit: &hir_expr.Literal) {
+    match &lit.kind {
+        &hir_expr.LiteralKind.Int { val, ty: _ } => {
+            b.tag(TAG_LITERAL_INT);
+            b.u64_val(val as u64);
+        }
+        &hir_expr.LiteralKind.Float { bits, ty: _ } => {
+            b.tag(TAG_LITERAL_FLOAT);
+            b.u64_val(bits);
+        }
+        &hir_expr.LiteralKind.Bool(v) => {
+            b.tag(TAG_LITERAL_BOOL);
+            b.u8_val(if v { 1 } else { 0 });
+        }
+        &hir_expr.LiteralKind.Str(ref s) => {
+            b.tag(TAG_LITERAL_STRING);
+            b.string_val(s);
+        }
+        &hir_expr.LiteralKind.ByteStr(ref bs) => {
+            b.tag(TAG_LITERAL_BYTES);
+            b.usize_val(bs.len());
+            b.bytes_raw(bs);
+        }
+        &hir_expr.LiteralKind.Char(c) => {
+            b.tag(TAG_LITERAL_CHAR);
+            b.i64_val(c as i64);
+        }
+    }
+}
+
+// ============================================================
 // Expression Canonicalization
 // ============================================================
 
 pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: &hir_expr.Expr) {
+    let empty_refs = DefRefEnv.empty();
+    canonicalize_expr_with_refs(b, env, expr, &empty_refs, Option.None);
+}
+
+pub fn canonicalize_expr_with_refs(
+    b: &mut CanonicalBuilder,
+    env: &mut DeBruijnEnv,
+    expr: &hir_expr.Expr,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) {
     match &expr.kind {
         &hir_expr.ExprKind.Literal(ref lit) => {
-            match &lit.kind {
-                &hir_expr.LiteralKind.Int { val, ty: _ } => {
-                    b.tag(TAG_LITERAL_INT);
-                    b.u64_val(val as u64);
-                }
-                &hir_expr.LiteralKind.Float { bits, ty: _ } => {
-                    b.tag(TAG_LITERAL_FLOAT);
-                    b.u64_val(bits);
-                }
-                &hir_expr.LiteralKind.Bool(v) => {
-                    b.tag(TAG_LITERAL_BOOL);
-                    b.u8_val(if v { 1 } else { 0 });
-                }
-                &hir_expr.LiteralKind.Str(ref s) => {
-                    b.tag(TAG_LITERAL_STRING);
-                    b.string_val(s);
-                }
-                &hir_expr.LiteralKind.Char(c) => {
-                    b.tag(TAG_LITERAL_INT);
-                    b.i64_val(c as i64);
-                }
-                _ => { b.tag(TAG_ERROR); }
-            }
+            canonicalize_literal(b, lit);
         }
 
         &hir_expr.ExprKind.Local(ref local_id) => {
@@ -301,7 +517,6 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
                     b.u32_val(idx);
                 }
                 Option.None => {
-                    // Unbound local — use raw index as fallback
                     b.tag(TAG_LOCAL_VAR);
                     b.u32_val(local_id.index);
                 }
@@ -310,40 +525,46 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
 
         &hir_expr.ExprKind.Path(ref resolved) => {
             b.tag(TAG_PATH_REF);
-            b.u32_val(resolved.def_id.index);
+            emit_def_ref(b, resolved.def_id.index, refs);
         }
 
         &hir_expr.ExprKind.Binary { ref operator, ref left, ref right } => {
             b.tag(TAG_BINARY);
             b.u8_val(binop_tag(operator));
-            canonicalize_expr(b, env, left.as_ref());
-            canonicalize_expr(b, env, right.as_ref());
+            canonicalize_expr_with_refs(b, env, left.as_ref(), refs, str_interner);
+            canonicalize_expr_with_refs(b, env, right.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Unary { ref operator, ref operand } => {
             b.tag(TAG_UNARY);
             b.u8_val(unop_tag(operator));
-            canonicalize_expr(b, env, operand.as_ref());
+            canonicalize_expr_with_refs(b, env, operand.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Call { ref callee, ref args } => {
             b.tag(TAG_CALL);
-            canonicalize_expr(b, env, callee.as_ref());
+            canonicalize_expr_with_refs(b, env, callee.as_ref(), refs, str_interner);
             b.usize_val(args.len());
             let mut i: usize = 0;
-            while i < args.len() { canonicalize_expr(b, env, &args[i]); i += 1; }
+            while i < args.len() {
+                canonicalize_expr_with_refs(b, env, &args[i], refs, str_interner);
+                i += 1;
+            }
         }
 
         &hir_expr.ExprKind.Block(ref block) => {
-            canonicalize_block(b, env, block);
+            canonicalize_block_with_refs(b, env, block, refs, str_interner);
         }
 
         &hir_expr.ExprKind.If { ref condition, ref then_branch, ref else_branch } => {
             b.tag(TAG_IF);
-            canonicalize_expr(b, env, condition.as_ref());
-            canonicalize_expr(b, env, then_branch.as_ref());
+            canonicalize_expr_with_refs(b, env, condition.as_ref(), refs, str_interner);
+            canonicalize_expr_with_refs(b, env, then_branch.as_ref(), refs, str_interner);
             match else_branch {
-                &Option.Some(ref eb) => { b.u8_val(1); canonicalize_expr(b, env, eb.as_ref()); }
+                &Option.Some(ref eb) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, eb.as_ref(), refs, str_interner);
+                }
                 &Option.None => { b.u8_val(0); }
             }
         }
@@ -351,49 +572,63 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
         &hir_expr.ExprKind.Return(ref val) => {
             b.tag(TAG_RETURN);
             match val {
-                &Option.Some(ref v) => { b.u8_val(1); canonicalize_expr(b, env, v.as_ref()); }
+                &Option.Some(ref v) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, v.as_ref(), refs, str_interner);
+                }
                 &Option.None => { b.u8_val(0); }
             }
         }
 
         &hir_expr.ExprKind.Assign { ref target, ref val } => {
             b.tag(TAG_ASSIGN);
-            canonicalize_expr(b, env, target.as_ref());
-            canonicalize_expr(b, env, val.as_ref());
+            canonicalize_expr_with_refs(b, env, target.as_ref(), refs, str_interner);
+            canonicalize_expr_with_refs(b, env, val.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Tuple(ref elems) => {
             b.tag(TAG_TUPLE);
             b.usize_val(elems.len());
             let mut i: usize = 0;
-            while i < elems.len() { canonicalize_expr(b, env, &elems[i]); i += 1; }
+            while i < elems.len() {
+                canonicalize_expr_with_refs(b, env, &elems[i], refs, str_interner);
+                i += 1;
+            }
         }
 
         &hir_expr.ExprKind.Field { ref base, ref field } => {
             b.tag(TAG_FIELD);
-            canonicalize_expr(b, env, base.as_ref());
-            // Use field name symbol index as canonical identifier
+            canonicalize_expr_with_refs(b, env, base.as_ref(), refs, str_interner);
             match field {
-                &hir_expr.FieldAccess.Named { ref name, field_idx: _ } => { b.u32_val(name.symbol.index); }
-                &hir_expr.FieldAccess.Index(idx) => { b.u32_val(idx); }
+                &hir_expr.FieldAccess.Named { ref name, field_idx: _ } => {
+                    b.u8_val(0);
+                    emit_symbol(b, name.symbol, str_interner);
+                }
+                &hir_expr.FieldAccess.Index(idx) => {
+                    b.u8_val(1);
+                    b.u32_val(idx);
+                }
             }
         }
 
         &hir_expr.ExprKind.Index { ref base, ref idx } => {
             b.tag(TAG_INDEX);
-            canonicalize_expr(b, env, base.as_ref());
-            canonicalize_expr(b, env, idx.as_ref());
+            canonicalize_expr_with_refs(b, env, base.as_ref(), refs, str_interner);
+            canonicalize_expr_with_refs(b, env, idx.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Loop { ref body, label: _ } => {
             b.tag(TAG_LOOP);
-            canonicalize_expr(b, env, body.as_ref());
+            canonicalize_expr_with_refs(b, env, body.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Break { label: _, ref val } => {
             b.tag(TAG_BREAK);
             match val {
-                &Option.Some(ref v) => { b.u8_val(1); canonicalize_expr(b, env, v.as_ref()); }
+                &Option.Some(ref v) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, v.as_ref(), refs, str_interner);
+                }
                 &Option.None => { b.u8_val(0); }
             }
         }
@@ -404,7 +639,7 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
 
         &hir_expr.ExprKind.Resume(ref val) => {
             b.tag(TAG_RESUME);
-            canonicalize_expr(b, env, val.as_ref());
+            canonicalize_expr_with_refs(b, env, val.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Default => {
@@ -413,78 +648,121 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
 
         &hir_expr.ExprKind.Match { ref scrutinee, ref arms } => {
             b.tag(TAG_MATCH);
-            canonicalize_expr(b, env, scrutinee.as_ref());
+            canonicalize_expr_with_refs(b, env, scrutinee.as_ref(), refs, str_interner);
             b.usize_val(arms.len());
             let mut i: usize = 0;
             while i < arms.len() {
-                canonicalize_pattern(b, env, &arms[i].pattern);
-                canonicalize_expr(b, env, &arms[i].body);
+                let saved_depth = env.depth();
+                canonicalize_pattern_with_refs(b, env, &arms[i].pattern, refs, str_interner);
+                match &arms[i].guard {
+                    &Option.Some(ref g) => {
+                        b.u8_val(1);
+                        canonicalize_expr_with_refs(b, env, g, refs, str_interner);
+                    }
+                    &Option.None => { b.u8_val(0); }
+                }
+                canonicalize_expr_with_refs(b, env, &arms[i].body, refs, str_interner);
+                env.pop_to(saved_depth);
                 i += 1;
             }
         }
 
         &hir_expr.ExprKind.Cast { ref expr, ty } => {
             b.tag(TAG_CAST);
-            canonicalize_expr(b, env, expr.as_ref());
-            canonicalize_type(b, ty);
+            canonicalize_expr_with_refs(b, env, expr.as_ref(), refs, str_interner);
+            canonicalize_type_with_refs(b, ty, refs);
         }
 
         &hir_expr.ExprKind.Struct { ref path, ref fields, ref base } => {
             b.tag(TAG_STRUCT_EXPR);
-            b.u32_val(path.def_id.index);
+            emit_def_ref(b, path.def_id.index, refs);
             b.usize_val(fields.len());
             let mut i: usize = 0;
             while i < fields.len() {
-                b.u32_val(fields[i].name.symbol.index);
-                canonicalize_expr(b, env, &fields[i].val);
+                emit_symbol(b, fields[i].name.symbol, str_interner);
+                canonicalize_expr_with_refs(b, env, &fields[i].val, refs, str_interner);
                 i += 1;
             }
             match base {
-                &Option.Some(ref be) => { b.u8_val(1); canonicalize_expr(b, env, be.as_ref()); }
+                &Option.Some(ref be) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, be.as_ref(), refs, str_interner);
+                }
                 &Option.None => { b.u8_val(0); }
             }
         }
 
-        &hir_expr.ExprKind.MethodCall { ref receiver, ref method, method_def: _, type_args: _, ref args } => {
+        &hir_expr.ExprKind.MethodCall { ref receiver, ref method, ref method_def, ref type_args, ref args } => {
             b.tag(TAG_METHOD_CALL);
-            canonicalize_expr(b, env, receiver.as_ref());
-            b.u32_val(method.symbol.index);
+            canonicalize_expr_with_refs(b, env, receiver.as_ref(), refs, str_interner);
+            match method_def {
+                &Option.Some(ref mdef) => {
+                    b.u8_val(1);
+                    emit_def_ref(b, mdef.index, refs);
+                }
+                &Option.None => {
+                    b.u8_val(0);
+                    emit_symbol(b, method.symbol, str_interner);
+                }
+            }
+            b.usize_val(type_args.len());
+            let mut ti: usize = 0;
+            while ti < type_args.len() {
+                canonicalize_type_with_refs(b, type_args[ti], refs);
+                ti += 1;
+            }
             b.usize_val(args.len());
             let mut i: usize = 0;
-            while i < args.len() { canonicalize_expr(b, env, &args[i]); i += 1; }
+            while i < args.len() {
+                canonicalize_expr_with_refs(b, env, &args[i], refs, str_interner);
+                i += 1;
+            }
         }
 
-        &hir_expr.ExprKind.Perform { ref effect_def, ref op_def, ref op_name, ref args } => {
+        &hir_expr.ExprKind.Perform { ref effect_def, op_def: _, ref op_name, ref args } => {
             b.tag(TAG_PERFORM);
-            b.u32_val(effect_def.index);
-            b.u32_val(op_name.index);
+            emit_def_ref(b, effect_def.index, refs);
+            emit_symbol(b, *op_name, str_interner);
             b.usize_val(args.len());
             let mut i: usize = 0;
-            while i < args.len() { canonicalize_expr(b, env, &args[i]); i += 1; }
+            while i < args.len() {
+                canonicalize_expr_with_refs(b, env, &args[i], refs, str_interner);
+                i += 1;
+            }
         }
 
         &hir_expr.ExprKind.Region { name: _, ref stmts, ref expr } => {
             b.tag(TAG_REGION);
+            let saved_depth = env.depth();
             b.usize_val(stmts.len());
             let mut i: usize = 0;
-            while i < stmts.len() { canonicalize_stmt(b, env, &stmts[i]); i += 1; }
+            while i < stmts.len() {
+                canonicalize_stmt_with_refs(b, env, &stmts[i], refs, str_interner);
+                i += 1;
+            }
             match expr {
-                &Option.Some(ref e) => { b.u8_val(1); canonicalize_expr(b, env, e.as_ref()); }
+                &Option.Some(ref e) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, e.as_ref(), refs, str_interner);
+                }
                 &Option.None => { b.u8_val(0); }
             }
+            env.pop_to(saved_depth);
         }
 
         &hir_expr.ExprKind.ForIter { label: _, ref pattern, ref iter, ref body } => {
             b.tag(TAG_FOR_ITER);
-            canonicalize_pattern(b, env, pattern.as_ref());
-            canonicalize_expr(b, env, iter.as_ref());
-            canonicalize_expr(b, env, body.as_ref());
+            canonicalize_expr_with_refs(b, env, iter.as_ref(), refs, str_interner);
+            let saved_depth = env.depth();
+            canonicalize_pattern_with_refs(b, env, pattern.as_ref(), refs, str_interner);
+            canonicalize_expr_with_refs(b, env, body.as_ref(), refs, str_interner);
+            env.pop_to(saved_depth);
         }
 
         &hir_expr.ExprKind.Closure { captures: _, params: _, return_ty, effects: _, ref body, body_id: _ } => {
             b.tag(TAG_CLOSURE);
-            canonicalize_type(b, return_ty);
-            canonicalize_expr(b, env, body.as_ref());
+            canonicalize_type_with_refs(b, return_ty, refs);
+            canonicalize_expr_with_refs(b, env, body.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Array(ref arr) => {
@@ -494,11 +772,14 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
                     b.u8_val(0);
                     b.usize_val(elems.len());
                     let mut i: usize = 0;
-                    while i < elems.len() { canonicalize_expr(b, env, &elems[i]); i += 1; }
+                    while i < elems.len() {
+                        canonicalize_expr_with_refs(b, env, &elems[i], refs, str_interner);
+                        i += 1;
+                    }
                 }
                 &hir_expr.ArrayExpr.Repeat { ref val, count } => {
                     b.u8_val(1);
-                    canonicalize_expr(b, env, val.as_ref());
+                    canonicalize_expr_with_refs(b, env, val.as_ref(), refs, str_interner);
                     b.u64_val(count);
                 }
             }
@@ -507,42 +788,53 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
         &hir_expr.ExprKind.AssignOp { ref operator, ref target, ref val } => {
             b.tag(TAG_ASSIGN_OP);
             b.u8_val(binop_tag(operator));
-            canonicalize_expr(b, env, target.as_ref());
-            canonicalize_expr(b, env, val.as_ref());
+            canonicalize_expr_with_refs(b, env, target.as_ref(), refs, str_interner);
+            canonicalize_expr_with_refs(b, env, val.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Unsafe(ref inner) => {
             b.tag(TAG_UNSAFE);
-            canonicalize_expr(b, env, inner.as_ref());
+            canonicalize_expr_with_refs(b, env, inner.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Heap(ref inner) => {
             b.tag(TAG_HEAP);
-            canonicalize_expr(b, env, inner.as_ref());
+            canonicalize_expr_with_refs(b, env, inner.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Stack(ref inner) => {
             b.tag(TAG_STACK);
-            canonicalize_expr(b, env, inner.as_ref());
+            canonicalize_expr_with_refs(b, env, inner.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Unchecked { checks: _, when_condition: _, ref body } => {
             b.tag(TAG_UNCHECKED);
-            canonicalize_expr(b, env, body.as_ref());
+            canonicalize_expr_with_refs(b, env, body.as_ref(), refs, str_interner);
         }
 
         &hir_expr.ExprKind.Range { ref start, ref end_val, inclusive } => {
             b.tag(TAG_RANGE);
             b.u8_val(if inclusive { 1 } else { 0 });
-            match start { &Option.Some(ref s) => { canonicalize_expr(b, env, s.as_ref()); } &Option.None => { b.u8_val(0); } }
-            match end_val { &Option.Some(ref e) => { canonicalize_expr(b, env, e.as_ref()); } &Option.None => { b.u8_val(0); } }
+            match start {
+                &Option.Some(ref s) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, s.as_ref(), refs, str_interner);
+                }
+                &Option.None => { b.u8_val(0); }
+            }
+            match end_val {
+                &Option.Some(ref e) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, e.as_ref(), refs, str_interner);
+                }
+                &Option.None => { b.u8_val(0); }
+            }
         }
 
         &hir_expr.ExprKind.Try(ref inner) => {
-            b.tag(TAG_UNSAFE); // reuse tag — try is semantically similar
-            canonicalize_expr(b, env, inner.as_ref());
+            b.tag(TAG_TRY);
+            canonicalize_expr_with_refs(b, env, inner.as_ref(), refs, str_interner);
         }
-
 
         _ => {
             b.tag(TAG_ERROR);
@@ -550,7 +842,13 @@ pub fn canonicalize_expr(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, expr: 
     }
 }
 
-fn canonicalize_pattern(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, pat: &hir_expr.Pattern) {
+fn canonicalize_pattern_with_refs(
+    b: &mut CanonicalBuilder,
+    env: &mut DeBruijnEnv,
+    pat: &hir_expr.Pattern,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) {
     match &pat.kind {
         &hir_expr.PatternKind.Binding { local_id, name: _, mode: _, subpattern: _ } => {
             b.u8_val(0x01);
@@ -559,99 +857,100 @@ fn canonicalize_pattern(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, pat: &h
         &hir_expr.PatternKind.Wildcard => { b.u8_val(0x02); }
         &hir_expr.PatternKind.Literal(ref lit) => {
             b.u8_val(0x03);
-            b.u8_val(0x10); // placeholder for literal pattern
+            canonicalize_literal(b, lit);
         }
         &hir_expr.PatternKind.Struct { ref path, ref fields, has_rest } => {
             b.u8_val(0x04);
-            b.u32_val(path.def_id.index);
+            emit_def_ref(b, path.def_id.index, refs);
+            b.u8_val(if has_rest { 1 } else { 0 });
             b.usize_val(fields.len());
             let mut i: usize = 0;
             while i < fields.len() {
-                b.u32_val(fields[i].name.symbol.index);
-                canonicalize_pattern(b, env, &fields[i].pattern);
+                emit_symbol(b, fields[i].name.symbol, str_interner);
+                canonicalize_pattern_with_refs(b, env, &fields[i].pattern, refs, str_interner);
                 i += 1;
             }
         }
         &hir_expr.PatternKind.TupleStruct { ref path, ref fields } => {
             b.u8_val(0x05);
-            b.u32_val(path.def_id.index);
+            emit_def_ref(b, path.def_id.index, refs);
             b.usize_val(fields.len());
             let mut i: usize = 0;
-            while i < fields.len() { canonicalize_pattern(b, env, &fields[i]); i += 1; }
+            while i < fields.len() {
+                canonicalize_pattern_with_refs(b, env, &fields[i], refs, str_interner);
+                i += 1;
+            }
         }
         &hir_expr.PatternKind.Tuple(ref pats) => {
             b.u8_val(0x06);
             b.usize_val(pats.len());
             let mut i: usize = 0;
-            while i < pats.len() { canonicalize_pattern(b, env, &pats[i]); i += 1; }
+            while i < pats.len() {
+                canonicalize_pattern_with_refs(b, env, &pats[i], refs, str_interner);
+                i += 1;
+            }
         }
         &hir_expr.PatternKind.Ref { mutable, ref inner } => {
             b.u8_val(0x07);
             b.u8_val(if mutable { 1 } else { 0 });
-            canonicalize_pattern(b, env, inner.as_ref());
+            canonicalize_pattern_with_refs(b, env, inner.as_ref(), refs, str_interner);
         }
         _ => { b.u8_val(0xFF); }
     }
 }
 
-fn canonicalize_stmt(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, stmt: &hir_expr.Stmt) {
+fn canonicalize_stmt_with_refs(
+    b: &mut CanonicalBuilder,
+    env: &mut DeBruijnEnv,
+    stmt: &hir_expr.Stmt,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) {
     match stmt {
         &hir_expr.Stmt.Let { ref pattern, ty: _, ref init, span: _ } => {
             b.tag(TAG_LET_STMT);
-            match &pattern.kind {
-                &hir_expr.PatternKind.Binding { local_id, name: _, mode: _, subpattern: _ } => {
-                    env.push(local_id.index);
-                }
-                _ => {}
-            }
+            // Canonicalize initializer BEFORE binding pattern (init cannot see the new binding).
             match init {
-                &Option.Some(ref e) => { b.u8_val(1); canonicalize_expr(b, env, e); }
+                &Option.Some(ref e) => {
+                    b.u8_val(1);
+                    canonicalize_expr_with_refs(b, env, e, refs, str_interner);
+                }
                 &Option.None => { b.u8_val(0); }
             }
+            canonicalize_pattern_with_refs(b, env, pattern, refs, str_interner);
         }
         &hir_expr.Stmt.Expr { ref expr, has_semi } => {
             b.tag(TAG_EXPR_STMT);
             b.u8_val(if has_semi { 1 } else { 0 });
-            canonicalize_expr(b, env, expr);
+            canonicalize_expr_with_refs(b, env, expr, refs, str_interner);
         }
         _ => { b.tag(TAG_ERROR); }
     }
 }
 
-fn canonicalize_block(b: &mut CanonicalBuilder, env: &mut DeBruijnEnv, block: &hir_expr.Block) {
+fn canonicalize_block_with_refs(
+    b: &mut CanonicalBuilder,
+    env: &mut DeBruijnEnv,
+    block: &hir_expr.Block,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) {
     b.tag(TAG_BLOCK);
+    let saved_depth = env.depth();
     b.usize_val(block.stmts.len());
-    let bindings_pushed: usize = 0;
     let mut i: usize = 0;
     while i < block.stmts.len() {
-        match &block.stmts[i] {
-            &hir_expr.Stmt.Let { ref pattern, ty: _, ref init, span: _ } => {
-                b.tag(TAG_LET_STMT);
-                // Push binding for de Bruijn
-                match &pattern.kind {
-                    &hir_expr.PatternKind.Binding { local_id, name: _, mode: _, subpattern: _ } => {
-                        env.push(local_id.index);
-                    }
-                    _ => {}
-                }
-                match init {
-                    &Option.Some(ref e) => { b.u8_val(1); canonicalize_expr(b, env, e); }
-                    &Option.None => { b.u8_val(0); }
-                }
-            }
-            &hir_expr.Stmt.Expr { ref expr, has_semi } => {
-                b.tag(TAG_EXPR_STMT);
-                b.u8_val(if has_semi { 1 } else { 0 });
-                canonicalize_expr(b, env, expr);
-            }
-            _ => { b.tag(TAG_ERROR); }
-        }
+        canonicalize_stmt_with_refs(b, env, &block.stmts[i], refs, str_interner);
         i += 1;
     }
     match &block.expr {
-        &Option.Some(ref e) => { b.u8_val(1); canonicalize_expr(b, env, e.as_ref()); }
+        &Option.Some(ref e) => {
+            b.u8_val(1);
+            canonicalize_expr_with_refs(b, env, e.as_ref(), refs, str_interner);
+        }
         &Option.None => { b.u8_val(0); }
     }
+    env.pop_to(saved_depth);
 }
 
 // ============================================================
@@ -696,11 +995,21 @@ fn unop_tag(op: &common.UnaryOp) -> u8 {
 // Item-Level Canonicalization
 // ============================================================
 
-/// Canonicalizes a function body. Pushes parameters to the de Bruijn env,
-/// canonicalizes parameter types and return type, then the body expression.
+/// Canonicalizes a function body with an empty reference environment (legacy API).
 pub fn canonicalize_fn_body(
     body: &hir_expr.Body,
     sig: &hir_item.FnSig,
+) -> Vec<u8> {
+    let empty_refs = DefRefEnv.empty();
+    canonicalize_fn_body_with_refs(body, sig, &empty_refs, Option.None)
+}
+
+/// Canonicalizes a function body using content-addressed DefId substitution.
+pub fn canonicalize_fn_body_with_refs(
+    body: &hir_expr.Body,
+    sig: &hir_item.FnSig,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
 ) -> Vec<u8> {
     let mut b = CanonicalBuilder.new();
     let mut env = DeBruijnEnv.new();
@@ -711,15 +1020,22 @@ pub fn canonicalize_fn_body(
     b.usize_val(sig.params.len());
     let mut pi: usize = 0;
     while pi < sig.params.len() {
-        canonicalize_type(&mut b, sig.params[pi].ty);
+        canonicalize_type_with_refs(&mut b, sig.params[pi].ty, refs);
         pi += 1;
     }
 
     // Return type
-    canonicalize_type(&mut b, sig.return_ty);
+    canonicalize_type_with_refs(&mut b, sig.return_ty, refs);
+
+    // Effect row
+    b.usize_val(sig.effects.effects.len());
+    let mut ei: usize = 0;
+    while ei < sig.effects.effects.len() {
+        emit_def_ref(&mut b, sig.effects.effects[ei].def_id.index, refs);
+        ei += 1;
+    }
 
     // Push parameter locals to de Bruijn env
-    // Body locals 1..param_count are parameters (local 0 is return place)
     let mut li: usize = 0;
     while li < body.locals.len() && li < (body.param_count as usize) {
         env.push(body.locals[li].id.index);
@@ -727,7 +1043,473 @@ pub fn canonicalize_fn_body(
     }
 
     // Canonicalize body expression
-    canonicalize_expr(&mut b, &mut env, &body.expr);
+    canonicalize_expr_with_refs(&mut b, &mut env, &body.expr, refs, str_interner);
 
     b.bytes
+}
+
+/// Canonicalizes a struct item definition.
+pub fn canonicalize_struct_with_refs(
+    s: &hir_item.StructDef,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) -> Vec<u8> {
+    let mut b = CanonicalBuilder.new();
+    b.tag(TAG_STRUCT_ITEM);
+    b.u8_val(if s.is_packed { 1 } else { 0 });
+    b.u32_val(s.align);
+    b.u8_val(if s.is_union { 1 } else { 0 });
+    match &s.body {
+        &hir_item.StructBody.Record(ref fields) => {
+            b.u8_val(0);
+            b.usize_val(fields.len());
+            let mut i: usize = 0;
+            while i < fields.len() {
+                emit_symbol(&mut b, fields[i].name.symbol, str_interner);
+                canonicalize_type_with_refs(&mut b, fields[i].ty, refs);
+                i += 1;
+            }
+        }
+        &hir_item.StructBody.Tuple(ref tys) => {
+            b.u8_val(1);
+            b.usize_val(tys.len());
+            let mut i: usize = 0;
+            while i < tys.len() {
+                canonicalize_type_with_refs(&mut b, tys[i], refs);
+                i += 1;
+            }
+        }
+        &hir_item.StructBody.Unit => {
+            b.u8_val(2);
+        }
+    }
+    b.bytes
+}
+
+/// Canonicalizes an enum item definition.
+pub fn canonicalize_enum_with_refs(
+    e: &hir_item.EnumDef,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) -> Vec<u8> {
+    let mut b = CanonicalBuilder.new();
+    b.tag(TAG_ENUM_ITEM);
+    b.usize_val(e.variants.len());
+    let mut vi: usize = 0;
+    while vi < e.variants.len() {
+        let v = &e.variants[vi];
+        emit_symbol(&mut b, v.name.symbol, str_interner);
+        b.u32_val(v.discriminant);
+        match &v.kind {
+            &hir_item.VariantKind.Unit => { b.u8_val(0); }
+            &hir_item.VariantKind.Tuple(ref tys) => {
+                b.u8_val(1);
+                b.usize_val(tys.len());
+                let mut i: usize = 0;
+                while i < tys.len() {
+                    canonicalize_type_with_refs(&mut b, tys[i], refs);
+                    i += 1;
+                }
+            }
+            &hir_item.VariantKind.Record(ref fields) => {
+                b.u8_val(2);
+                b.usize_val(fields.len());
+                let mut i: usize = 0;
+                while i < fields.len() {
+                    emit_symbol(&mut b, fields[i].name.symbol, str_interner);
+                    canonicalize_type_with_refs(&mut b, fields[i].ty, refs);
+                    i += 1;
+                }
+            }
+        }
+        vi += 1;
+    }
+    b.bytes
+}
+
+/// Canonicalizes an effect item definition.
+pub fn canonicalize_effect_with_refs(
+    eff: &hir_item.EffectDef,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) -> Vec<u8> {
+    let mut b = CanonicalBuilder.new();
+    b.tag(TAG_EFFECT_ITEM);
+    b.usize_val(eff.parents.len());
+    let mut pi: usize = 0;
+    while pi < eff.parents.len() {
+        emit_def_ref(&mut b, eff.parents[pi].def_id.index, refs);
+        pi += 1;
+    }
+    b.usize_val(eff.operations.len());
+    let mut oi: usize = 0;
+    while oi < eff.operations.len() {
+        let op = &eff.operations[oi];
+        emit_symbol(&mut b, op.name.symbol, str_interner);
+        b.usize_val(op.param_tys.len());
+        let mut ti: usize = 0;
+        while ti < op.param_tys.len() {
+            canonicalize_type_with_refs(&mut b, op.param_tys[ti], refs);
+            ti += 1;
+        }
+        canonicalize_type_with_refs(&mut b, op.return_ty, refs);
+        oi += 1;
+    }
+    b.bytes
+}
+
+/// Canonicalizes a type alias item definition.
+pub fn canonicalize_type_alias_with_refs(
+    ta: &hir_item.TypeAliasDef,
+    refs: &DefRefEnv,
+) -> Vec<u8> {
+    let mut b = CanonicalBuilder.new();
+    b.tag(TAG_TYPE_ALIAS_ITEM);
+    canonicalize_type_with_refs(&mut b, ta.ty, refs);
+    b.bytes
+}
+
+/// Canonicalizes a const or static item definition.
+pub fn canonicalize_value_item_with_refs(
+    is_static: bool,
+    mutable: bool,
+    ty: type_intern.TyId,
+    body_opt: Option<&hir_expr.Body>,
+    refs: &DefRefEnv,
+    str_interner: Option<&interner.StringInterner>,
+) -> Vec<u8> {
+    let mut b = CanonicalBuilder.new();
+    if is_static {
+        b.tag(TAG_STATIC_ITEM);
+        b.u8_val(if mutable { 1 } else { 0 });
+    } else {
+        b.tag(TAG_CONST_ITEM);
+    }
+    canonicalize_type_with_refs(&mut b, ty, refs);
+    match body_opt {
+        Option.Some(body) => {
+            b.u8_val(1);
+            let mut env = DeBruijnEnv.new();
+            canonicalize_expr_with_refs(&mut b, &mut env, &body.expr, refs, str_interner);
+        }
+        Option.None => {
+            b.u8_val(0);
+        }
+    }
+    b.bytes
+}
+
+// ============================================================
+// Dependency Collection (for Tarjan SCC / Merkle-DAG ordering)
+// ============================================================
+
+pub fn collect_type_deps(ty: type_intern.TyId, out: &mut Vec<u32>) {
+    let interner_ref = type_intern.type_interner();
+    let kind = interner_ref.get(ty);
+    match kind {
+        &type_intern.InternedTypeKind.Adt { ref def_id, args } => {
+            out.push(def_id.index);
+            let n = interner_ref.ty_list_len(args);
+            let mut i: usize = 0;
+            while i < n {
+                collect_type_deps(interner_ref.get_ty_list_element(args, i), out);
+                i += 1;
+            }
+        }
+        &type_intern.InternedTypeKind.Ref { inner, mutable: _ } => {
+            collect_type_deps(inner, out);
+        }
+        &type_intern.InternedTypeKind.Ptr { inner, mutable: _ } => {
+            collect_type_deps(inner, out);
+        }
+        &type_intern.InternedTypeKind.Slice { element } => {
+            collect_type_deps(element, out);
+        }
+        &type_intern.InternedTypeKind.Fn { params, ret, effects: _ } => {
+            let n = interner_ref.ty_list_len(params);
+            let mut i: usize = 0;
+            while i < n {
+                collect_type_deps(interner_ref.get_ty_list_element(params, i), out);
+                i += 1;
+            }
+            collect_type_deps(ret, out);
+        }
+        &type_intern.InternedTypeKind.Tuple(elems) => {
+            let n = interner_ref.ty_list_len(elems);
+            let mut i: usize = 0;
+            while i < n {
+                collect_type_deps(interner_ref.get_ty_list_element(elems, i), out);
+                i += 1;
+            }
+        }
+        &type_intern.InternedTypeKind.Array { element, size: _ } => {
+            collect_type_deps(element, out);
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_pattern_deps(pat: &hir_expr.Pattern, out: &mut Vec<u32>) {
+    match &pat.kind {
+        &hir_expr.PatternKind.Struct { ref path, ref fields, has_rest: _ } => {
+            out.push(path.def_id.index);
+            let mut i: usize = 0;
+            while i < fields.len() {
+                collect_pattern_deps(&fields[i].pattern, out);
+                i += 1;
+            }
+        }
+        &hir_expr.PatternKind.TupleStruct { ref path, ref fields } => {
+            out.push(path.def_id.index);
+            let mut i: usize = 0;
+            while i < fields.len() {
+                collect_pattern_deps(&fields[i], out);
+                i += 1;
+            }
+        }
+        &hir_expr.PatternKind.Tuple(ref pats) => {
+            let mut i: usize = 0;
+            while i < pats.len() {
+                collect_pattern_deps(&pats[i], out);
+                i += 1;
+            }
+        }
+        &hir_expr.PatternKind.Ref { mutable: _, ref inner } => {
+            collect_pattern_deps(inner.as_ref(), out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_deps(stmt: &hir_expr.Stmt, out: &mut Vec<u32>) {
+    match stmt {
+        &hir_expr.Stmt.Let { ref pattern, ty: _, ref init, span: _ } => {
+            collect_pattern_deps(pattern, out);
+            match init {
+                &Option.Some(ref e) => { collect_expr_deps(e, out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.Stmt.Expr { ref expr, has_semi: _ } => {
+            collect_expr_deps(expr, out);
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_expr_deps(expr: &hir_expr.Expr, out: &mut Vec<u32>) {
+    match &expr.kind {
+        &hir_expr.ExprKind.Path(ref resolved) => {
+            out.push(resolved.def_id.index);
+        }
+        &hir_expr.ExprKind.Binary { operator: _, ref left, ref right } => {
+            collect_expr_deps(left.as_ref(), out);
+            collect_expr_deps(right.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Unary { operator: _, ref operand } => {
+            collect_expr_deps(operand.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Call { ref callee, ref args } => {
+            collect_expr_deps(callee.as_ref(), out);
+            let mut i: usize = 0;
+            while i < args.len() { collect_expr_deps(&args[i], out); i += 1; }
+        }
+        &hir_expr.ExprKind.Block(ref block) => {
+            let mut i: usize = 0;
+            while i < block.stmts.len() { collect_stmt_deps(&block.stmts[i], out); i += 1; }
+            match &block.expr {
+                &Option.Some(ref e) => { collect_expr_deps(e.as_ref(), out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.ExprKind.If { ref condition, ref then_branch, ref else_branch } => {
+            collect_expr_deps(condition.as_ref(), out);
+            collect_expr_deps(then_branch.as_ref(), out);
+            match else_branch {
+                &Option.Some(ref eb) => { collect_expr_deps(eb.as_ref(), out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.ExprKind.Return(ref val) => {
+            match val {
+                &Option.Some(ref v) => { collect_expr_deps(v.as_ref(), out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.ExprKind.Assign { ref target, ref val } => {
+            collect_expr_deps(target.as_ref(), out);
+            collect_expr_deps(val.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Tuple(ref elems) => {
+            let mut i: usize = 0;
+            while i < elems.len() { collect_expr_deps(&elems[i], out); i += 1; }
+        }
+        &hir_expr.ExprKind.Field { ref base, field: _ } => {
+            collect_expr_deps(base.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Index { ref base, ref idx } => {
+            collect_expr_deps(base.as_ref(), out);
+            collect_expr_deps(idx.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Loop { ref body, label: _ } => {
+            collect_expr_deps(body.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Break { label: _, ref val } => {
+            match val {
+                &Option.Some(ref v) => { collect_expr_deps(v.as_ref(), out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.ExprKind.Resume(ref val) => {
+            collect_expr_deps(val.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Match { ref scrutinee, ref arms } => {
+            collect_expr_deps(scrutinee.as_ref(), out);
+            let mut i: usize = 0;
+            while i < arms.len() {
+                collect_pattern_deps(&arms[i].pattern, out);
+                match &arms[i].guard {
+                    &Option.Some(ref g) => { collect_expr_deps(g, out); }
+                    &Option.None => {}
+                }
+                collect_expr_deps(&arms[i].body, out);
+                i += 1;
+            }
+        }
+        &hir_expr.ExprKind.Cast { ref expr, ty } => {
+            collect_expr_deps(expr.as_ref(), out);
+            collect_type_deps(ty, out);
+        }
+        &hir_expr.ExprKind.Struct { ref path, ref fields, ref base } => {
+            out.push(path.def_id.index);
+            let mut i: usize = 0;
+            while i < fields.len() { collect_expr_deps(&fields[i].val, out); i += 1; }
+            match base {
+                &Option.Some(ref be) => { collect_expr_deps(be.as_ref(), out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.ExprKind.MethodCall { ref receiver, method: _, ref method_def, ref type_args, ref args } => {
+            collect_expr_deps(receiver.as_ref(), out);
+            match method_def {
+                &Option.Some(ref mdef) => { out.push(mdef.index); }
+                &Option.None => {}
+            }
+            let mut ti: usize = 0;
+            while ti < type_args.len() { collect_type_deps(type_args[ti], out); ti += 1; }
+            let mut i: usize = 0;
+            while i < args.len() { collect_expr_deps(&args[i], out); i += 1; }
+        }
+        &hir_expr.ExprKind.Perform { ref effect_def, op_def: _, op_name: _, ref args } => {
+            out.push(effect_def.index);
+            let mut i: usize = 0;
+            while i < args.len() { collect_expr_deps(&args[i], out); i += 1; }
+        }
+        &hir_expr.ExprKind.Region { name: _, ref stmts, ref expr } => {
+            let mut i: usize = 0;
+            while i < stmts.len() { collect_stmt_deps(&stmts[i], out); i += 1; }
+            match expr {
+                &Option.Some(ref e) => { collect_expr_deps(e.as_ref(), out); }
+                &Option.None => {}
+            }
+        }
+        &hir_expr.ExprKind.ForIter { label: _, ref pattern, ref iter, ref body } => {
+            collect_pattern_deps(pattern.as_ref(), out);
+            collect_expr_deps(iter.as_ref(), out);
+            collect_expr_deps(body.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Closure { captures: _, params: _, return_ty, effects: _, ref body, body_id: _ } => {
+            collect_type_deps(return_ty, out);
+            collect_expr_deps(body.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Array(ref arr) => {
+            match arr {
+                &hir_expr.ArrayExpr.List(ref elems) => {
+                    let mut i: usize = 0;
+                    while i < elems.len() { collect_expr_deps(&elems[i], out); i += 1; }
+                }
+                &hir_expr.ArrayExpr.Repeat { ref val, count: _ } => {
+                    collect_expr_deps(val.as_ref(), out);
+                }
+            }
+        }
+        &hir_expr.ExprKind.AssignOp { operator: _, ref target, ref val } => {
+            collect_expr_deps(target.as_ref(), out);
+            collect_expr_deps(val.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Unsafe(ref inner) => { collect_expr_deps(inner.as_ref(), out); }
+        &hir_expr.ExprKind.Heap(ref inner) => { collect_expr_deps(inner.as_ref(), out); }
+        &hir_expr.ExprKind.Stack(ref inner) => { collect_expr_deps(inner.as_ref(), out); }
+        &hir_expr.ExprKind.Unchecked { checks: _, when_condition: _, ref body } => {
+            collect_expr_deps(body.as_ref(), out);
+        }
+        &hir_expr.ExprKind.Range { ref start, ref end_val, inclusive: _ } => {
+            match start { &Option.Some(ref s) => { collect_expr_deps(s.as_ref(), out); } &Option.None => {} }
+            match end_val { &Option.Some(ref e) => { collect_expr_deps(e.as_ref(), out); } &Option.None => {} }
+        }
+        &hir_expr.ExprKind.Try(ref inner) => { collect_expr_deps(inner.as_ref(), out); }
+        _ => {}
+    }
+}
+
+pub fn collect_fn_deps(body: &hir_expr.Body, sig: &hir_item.FnSig, out: &mut Vec<u32>) {
+    let mut pi: usize = 0;
+    while pi < sig.params.len() {
+        collect_type_deps(sig.params[pi].ty, out);
+        pi += 1;
+    }
+    collect_type_deps(sig.return_ty, out);
+    let mut ei: usize = 0;
+    while ei < sig.effects.effects.len() {
+        out.push(sig.effects.effects[ei].def_id.index);
+        ei += 1;
+    }
+    collect_expr_deps(&body.expr, out);
+}
+
+pub fn collect_struct_deps(s: &hir_item.StructDef, out: &mut Vec<u32>) {
+    match &s.body {
+        &hir_item.StructBody.Record(ref fields) => {
+            let mut i: usize = 0;
+            while i < fields.len() { collect_type_deps(fields[i].ty, out); i += 1; }
+        }
+        &hir_item.StructBody.Tuple(ref tys) => {
+            let mut i: usize = 0;
+            while i < tys.len() { collect_type_deps(tys[i], out); i += 1; }
+        }
+        &hir_item.StructBody.Unit => {}
+    }
+}
+
+pub fn collect_enum_deps(e: &hir_item.EnumDef, out: &mut Vec<u32>) {
+    let mut vi: usize = 0;
+    while vi < e.variants.len() {
+        match &e.variants[vi].kind {
+            &hir_item.VariantKind.Unit => {}
+            &hir_item.VariantKind.Tuple(ref tys) => {
+                let mut i: usize = 0;
+                while i < tys.len() { collect_type_deps(tys[i], out); i += 1; }
+            }
+            &hir_item.VariantKind.Record(ref fields) => {
+                let mut i: usize = 0;
+                while i < fields.len() { collect_type_deps(fields[i].ty, out); i += 1; }
+            }
+        }
+        vi += 1;
+    }
+}
+
+pub fn collect_effect_deps(eff: &hir_item.EffectDef, out: &mut Vec<u32>) {
+    let mut pi: usize = 0;
+    while pi < eff.parents.len() { out.push(eff.parents[pi].def_id.index); pi += 1; }
+    let mut oi: usize = 0;
+    while oi < eff.operations.len() {
+        let mut ti: usize = 0;
+        while ti < eff.operations[oi].param_tys.len() {
+            collect_type_deps(eff.operations[oi].param_tys[ti], out);
+            ti += 1;
+        }
+        collect_type_deps(eff.operations[oi].return_ty, out);
+        oi += 1;
+    }
 }
