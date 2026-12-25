@@ -60,7 +60,8 @@ pub fn emit_statement(
     ctx: &mut codegen_ctx.CodegenCtx,
     stmt: &mir_stmt.Statement,
 ) {
-    let t_total = blood_clock_millis();
+    let timings_on = common.timings();
+    let t_total = if timings_on { blood_clock_millis() } else { 0 };
     ctx.current_span = Option.Some(stmt.span);
     if ctx.trace_codegen {
         let trace = dump_mir.format_statement(stmt);
@@ -68,23 +69,31 @@ pub fn emit_statement(
         ctx.write_string(&trace);
         ctx.newline();
     }
-    @unsafe { STMT_T_COUNT_TOTAL += 1; }
+    if timings_on {
+        @unsafe { STMT_T_COUNT_TOTAL += 1; }
+    }
     match &stmt.kind {
         &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
-            let t_arm = blood_clock_millis();
-            @unsafe { STMT_T_COUNT_ASSIGN += 1; }
-            let t_place = blood_clock_millis();
-            let dest = codegen_place.emit_place_data_ptr(ctx, place);
-            @unsafe { STMT_T_ASSIGN_PLACE_MS += blood_clock_millis() - t_place; }
-            let t_type = blood_clock_millis();
-            let dest_ty = ctx.get_local_type(place.local);
-            @unsafe { STMT_T_ASSIGN_TYPE_MS += blood_clock_millis() - t_type; }
-            let t_rval = blood_clock_millis();
-            codegen_expr.emit_rvalue(ctx, dest.as_str(), dest_ty.as_str(), rvalue);
-            @unsafe { STMT_T_ASSIGN_RVALUE_MS += blood_clock_millis() - t_rval; }
+            if timings_on {
+                let t_arm = blood_clock_millis();
+                @unsafe { STMT_T_COUNT_ASSIGN += 1; }
+                let t_place = blood_clock_millis();
+                let dest = codegen_place.emit_place_data_ptr(ctx, place);
+                @unsafe { STMT_T_ASSIGN_PLACE_MS += blood_clock_millis() - t_place; }
+                let t_type = blood_clock_millis();
+                let dest_ty = ctx.get_local_type(place.local);
+                @unsafe { STMT_T_ASSIGN_TYPE_MS += blood_clock_millis() - t_type; }
+                let t_rval = blood_clock_millis();
+                codegen_expr.emit_rvalue(ctx, dest.as_str(), dest_ty.as_str(), rvalue);
+                @unsafe { STMT_T_ASSIGN_RVALUE_MS += blood_clock_millis() - t_rval; }
+                @unsafe { STMT_T_ASSIGN_MS += blood_clock_millis() - t_arm; }
+            } else {
+                let dest = codegen_place.emit_place_data_ptr(ctx, place);
+                let dest_ty = ctx.get_local_type(place.local);
+                codegen_expr.emit_rvalue(ctx, dest.as_str(), dest_ty.as_str(), rvalue);
+            }
             // V1 gen ref propagation removed — fat refs (V2) carry generation
             // in the { ptr, i32 } struct itself, making _gen allocas unnecessary.
-            @unsafe { STMT_T_ASSIGN_MS += blood_clock_millis() - t_arm; }
         }
         &mir_stmt.StatementKind.StorageLive(ref local) => {
             // In LLVM IR, storage is typically handled by alloca placement
@@ -1636,7 +1645,9 @@ pub fn emit_statement(
             }
         }
     }
-    @unsafe { STMT_T_TOTAL_MS += blood_clock_millis() - t_total; }
+    if timings_on {
+        @unsafe { STMT_T_TOTAL_MS += blood_clock_millis() - t_total; }
+    }
 }
 
 /// Emits a sequence of statements.
