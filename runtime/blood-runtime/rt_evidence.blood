@@ -353,7 +353,13 @@ pub fn rt_evidence_push_with_state(ev: *mut u8, effect_id: i64, state: *mut u8, 
             rt_panic.rt_panic("evidence_push: handler not registered for effect");
         }
         let state_addr: i64 = alloc.ptr_to_addr(state);
+        let prev_len: i64 = ev_len(ev_addr);
         ev_push(ev_addr, effect_id, reg_idx, state_addr, prompt_addr);
+        if prev_len == 0 {
+            INLINE_EVIDENCE_ID = effect_id;
+        } else {
+            INLINE_EVIDENCE_ID = 0;
+        }
     }
 }
 
@@ -363,7 +369,15 @@ pub fn rt_evidence_push_by_index(ev: *mut u8, registry_index: i64, state: *mut u
         let ev_addr: i64 = alloc.ptr_to_addr(ev);
         let effect_id: i64 = reg_read_effect_id(registry_index);
         let state_addr: i64 = alloc.ptr_to_addr(state);
+        let prev_len: i64 = ev_len(ev_addr);
         ev_push(ev_addr, effect_id, registry_index, state_addr, prompt_addr);
+        // Maintain inline evidence hint inside push_by_index so codegen
+        // doesn't need a separate FFI call to blood_evidence_set_inline.
+        if prev_len == 0 {
+            INLINE_EVIDENCE_ID = effect_id;
+        } else {
+            INLINE_EVIDENCE_ID = 0;
+        }
     }
 }
 
@@ -380,7 +394,15 @@ pub fn rt_evidence_clear_inline() {
 #[export_name = "blood_evidence_pop"]
 pub fn rt_evidence_pop(ev: *mut u8) -> i64 {
     @unsafe {
-        ev_pop(alloc.ptr_to_addr(ev))
+        let ev_addr: i64 = alloc.ptr_to_addr(ev);
+        let reg_idx: i64 = ev_pop(ev_addr);
+        let new_len: i64 = ev_len(ev_addr);
+        if new_len == 1 {
+            INLINE_EVIDENCE_ID = ev_read_effect_id(ev_addr, 0);
+        } else {
+            INLINE_EVIDENCE_ID = 0;
+        }
+        reg_idx
     }
 }
 
