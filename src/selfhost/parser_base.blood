@@ -206,7 +206,7 @@ impl<'src> Parser<'src> {
     pub fn expect_closing_angle(self: &mut Self) -> bool {
         if self.pending_gt {
             self.pending_gt = false;
-            self.previous = token.Token { kind: token.TokenKind.Gt, span: self.previous.span, leading_trivia: Vec.new() };
+            self.previous = token.Token { kind: token.TokenKind.Gt, span: self.previous.span, has_leading_newline: false };
             return true;
         }
         if self.current.kind == token.TokenKind.Gt {
@@ -217,7 +217,7 @@ impl<'src> Parser<'src> {
             let shr_span = self.current.span;
             self.pending_gt = true;
             self.advance();
-            self.previous = token.Token { kind: token.TokenKind.Gt, span: shr_span, leading_trivia: Vec.new() };
+            self.previous = token.Token { kind: token.TokenKind.Gt, span: shr_span, has_leading_newline: false };
             return true;
         }
         self.error_expected_kind(token.TokenKind.Gt);
@@ -584,11 +584,19 @@ impl<'src> Parser<'src> {
                 // Hash collision with a different symbol — fall through to
                 // the slow path so we don't overwrite the hash entry.
             }
-            Option.None => {}
+            Option.None => {
+                // Hash never seen before: guaranteed new symbol — insert in O(1)
+                // without scanning self.interned.
+                let new_index = self.interned.len() as u32;
+                let entry = InternEntry { start: start, end: end };
+                self.interned.push(entry);
+                self.intern_hash.insert(h, new_index);
+                return new_index;
+            }
         }
 
-        // Slow path: either first time seeing this hash, or a collision.
-        // Linear-scan to find an existing match, else append.
+        // Hash collision slow path (extremely rare with 64-bit FNV-1a):
+        // linear-scan to check whether this colliding symbol was already interned.
         for i in 0usize..self.interned.len() {
             let entry = self.interned[i];
             let entry_len = entry.end - entry.start;
@@ -608,16 +616,10 @@ impl<'src> Parser<'src> {
             }
         }
 
-        // Not found — add new entry and populate the hash (first-come-first-served:
-        // if the slot is already taken by a colliding key, we leave it alone so
-        // that its owner still hits the fast path).
+        // Colliding new symbol — append without overwriting existing hash owner.
         let new_index = self.interned.len() as u32;
         let entry = InternEntry { start: start, end: end };
         self.interned.push(entry);
-        match self.intern_hash.get(h) {
-            Option.Some(_) => {} // Collision — keep the existing owner
-            Option.None => { self.intern_hash.insert(h, new_index); }
-        }
         new_index
     }
 
