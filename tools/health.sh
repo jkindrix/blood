@@ -12,6 +12,7 @@
 #
 #   ./tools/health.sh            measure, print
 #   ./tools/health.sh --write    also regenerate STATE.md
+#   ./tools/health.sh --offline  do not query GitHub for the most recent CI run
 #   ./tools/health.sh --full     additionally run the corpus (slow, minutes)
 #
 # Exit: 0 healthy | 1 one or more checks failed
@@ -21,9 +22,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT" || exit 2
 GREP="$(type -P grep)"
 SELFHOST="$REPO_ROOT/src/selfhost"
-WRITE=0; FULL=0
+WRITE=0; FULL=0; OFFLINE=0
 for a in "$@"; do
-    case "$a" in --write) WRITE=1;; --full) FULL=1;; esac
+    case "$a" in --write) WRITE=1;; --full) FULL=1;; --offline) OFFLINE=1;; *) printf 'unknown option: %s\n' "$a" >&2; exit 2;; esac
 done
 
 fails=0
@@ -65,13 +66,15 @@ else
 fi
 
 # --- runtime consistency (the single most expensive documented mistake) -----
-A1="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
+A1="$REPO_ROOT/runtime/blood-runtime/build/debug/libblood_runtime_blood.a"
+[ -f "$A1" ] || A1="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
+A1="${RUNTIME_A:-$A1}"
 A2="$SELFHOST/build/libblood_runtime.a"
 if [ -f "$A1" ] && [ -f "$A2" ]; then
-    if [ "$(md5sum < "$A1")" = "$(md5sum < "$A2")" ]; then
+    if cmp -s -- "$A1" "$A2"; then
         check "runtime consistency" ok "$(md5sum < "$A1" | cut -c1-8)"
     else
-        check "runtime consistency" fail "bootstrap/ and build/ archives differ — see CLAUDE.md runtime-evolution gotcha"
+        check "runtime consistency" fail "selected runtime differs from compiler sibling; rebuild first_gen --with-runtime"
     fi
 else
     check "runtime consistency" warn "one or both archives absent"
@@ -106,15 +109,17 @@ fi
 # --- corpus -----------------------------------------------------------------
 CORPUS_N=$(ls -d "$REPO_ROOT"/corpus/*/ 2>/dev/null | wc -l)
 if [ "$FULL" = "1" ] && [ -x "$REPO_ROOT/corpus/run_corpus.sh" ]; then
-    cres=$("$REPO_ROOT/corpus/run_corpus.sh" 2>&1)
+    cres=$("$REPO_ROOT/corpus/run_corpus.sh" 2>&1); corpus_status=$?
     cpass=$(echo "$cres" | $GREP -oE 'Passed: [0-9]+' | awk '{print $2}')
     cknown=$(echo "$cres" | $GREP -oE 'Known-failing: [0-9]+' | awk '{print $2}')
     creg=$(echo "$cres" | $GREP -oE 'Regressed: [0-9]+' | awk '{print $2}')
     if [ -z "$cpass" ] || [ -z "$creg" ]; then
         check "corpus (ran)" fail "could not parse run_corpus.sh output"
-    elif [ "$creg" -gt 0 ]; then
+    elif [ "$corpus_status" -ne 0 ] || [ "$creg" -gt 0 ]; then
         check "corpus (ran)" fail "$creg REGRESSED -- $cpass/$CORPUS_N compile"
-    elif [ "${cknown:-0}" -gt 0 ]; then
+    elif [ -z "$cknown" ] || [ "$((cpass + cknown))" -ne "$CORPUS_N" ]; then
+        check "corpus (ran)" fail "incomplete project counts"
+    elif [ "$cknown" -gt 0 ]; then
         check "corpus (ran)" warn "$cpass/$CORPUS_N compile; $cknown known failure(s) are the next work"
     else
         check "corpus (ran)" ok "$cpass/$CORPUS_N compile"
@@ -128,8 +133,9 @@ if [ -x "$REPO_ROOT/tools/builtin-parity.sh" ]; then
     bp=$("$REPO_ROOT/tools/builtin-parity.sh" 2>&1); bprc=$?
     nph=$(echo "$bp" | $GREP -oE '[0-9]+ known PHANTOM' | awk '{print $1}')
     if [ "$bprc" -ne 0 ]; then check "builtin parity" fail "new unclassified builtin — run tools/builtin-parity.sh"
-    elif [ "${nph:-0}" -gt 0 ]; then check "builtin parity" warn "${nph} builtins typecheck but fail at link"
-    else check "builtin parity" ok "no phantom builtins"; fi
+    elif [ -z "$nph" ]; then check "builtin parity" fail "missing parity summary"
+    elif [ "$nph" -gt 0 ]; then check "builtin parity" warn "${nph} recorded exports absent from the selected runtime"
+    else check "builtin parity" ok "all recorded phantom names have exports"; fi
 else
     check "builtin parity" warn "tools/builtin-parity.sh absent"
 fi
@@ -172,7 +178,9 @@ fi
 # --- last CI result ----------------------------------------------------------
 # CI failure mail goes to the repository owner. If nobody reads it, a red trunk is
 # invisible -- unless the next session's first command reports it. That is this.
-if command -v gh >/dev/null 2>&1; then
+if [ "$OFFLINE" = 1 ]; then
+    check "last CI run" warn "not queried (--offline)"
+elif command -v gh >/dev/null 2>&1; then
     last=$(timeout 20 gh run list --workflow=health.yml --branch main --limit 5 \
         --json status,conclusion,headSha,createdAt \
         -q '[.[] | select(.status=="completed")][0] | "\(.conclusion) \(.headSha[0:8]) \(.createdAt[0:10])"' 2>/dev/null)

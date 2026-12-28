@@ -64,10 +64,15 @@ sort -u "$tmp/suspects" > "$tmp/suspects_sorted"
 
 new=$(comm -23 "$tmp/suspects_sorted" "$tmp/known")
 gone=$(comm -13 "$tmp/suspects_sorted" "$tmp/known")
-n_phantom=$("$GREP" -v '^#' "$BASELINE" | awk '$2=="PHANTOM"' | wc -l)
+# The recorded baseline describes the bootstrap archive. Never infer an
+# active failure from that list after linking a newer runtime. Require each
+# original phantom to have a real export, not just an incidental codegen hit.
+awk '$1 !~ /^#/ && $2=="PHANTOM" { print $1 }' "$BASELINE" | sort -u > "$tmp/phantoms"
+comm -23 "$tmp/phantoms" "$tmp/rtsyms" > "$tmp/unresolved-phantoms"
+n_phantom=$(wc -l < "$tmp/unresolved-phantoms")
 
 echo "builtin-parity: $n_reg registered, $n_sym runtime symbols, $(wc -l < "$tmp/suspects_sorted") unresolved"
-echo "                $n_phantom known PHANTOM (typechecks, fails at link)"
+echo "                $n_phantom known PHANTOM names still missing from this archive"
 
 rc=0
 if [ -n "$new" ]; then
@@ -81,7 +86,12 @@ if [ -n "$new" ]; then
 fi
 if [ -n "$gone" ]; then
     echo
-    echo "RESOLVED (baseline is now stale -- remove these entries):"
+    echo "RESOLVED relative to the recorded bootstrap archive:"
     printf '  %s\n' $gone
+fi
+if [[ ${BLOOD_REQUIRE_BUILTINS:-0} == 1 && $n_phantom != 0 ]]; then
+    printf 'Missing runtime exports:\n' >&2
+    cat "$tmp/unresolved-phantoms" >&2
+    rc=1
 fi
 exit $rc

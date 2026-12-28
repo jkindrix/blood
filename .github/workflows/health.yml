@@ -46,7 +46,7 @@ jobs:
     name: Bootstrap + goldens + corpus
     runs-on: ubuntu-24.04
     env:
-      RUNTIME_A: ${{ github.workspace }}/bootstrap/libblood_runtime_blood.a
+      GOLDEN_JOBS: "4"
       BLOOD_NO_PERF_ALARM: 1
       # ubuntu-24.04 has 16 GB. Parallel codegen (4 workers) peaks near 13 GB
       # and gets SIGTERM'd right before link. Sequential is ~3x slower but fits.
@@ -57,9 +57,13 @@ jobs:
       - name: Install LLVM ${{ env.LLVM_VERSION }}
         run: wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${{ env.LLVM_VERSION }}
 
-      - name: Build first_gen from the committed seed
+      - name: Build the runtime and first_gen from the committed seed
         working-directory: src/selfhost
-        run: ./build_selfhost.sh build first_gen
+        run: ./build_selfhost.sh build first_gen --with-runtime
+
+      # Fixed commands and literal options only. No event data enters the shell.
+      - name: Check the freshly built runtime exports
+        run: BLOOD_REQUIRE_BUILTINS=1 ./tools/builtin-parity.sh
 
       # Cold run: the local `test golden' often reports `cached: N', which
       # verifies less than it appears to. CI clears caches first so the number

@@ -119,8 +119,8 @@ jobs:
     name: Selfhost Bootstrap + Golden Tests
     runs-on: ubuntu-24.04
     env:
-      # Use the committed runtime archive for linking
-      RUNTIME_A: ${{ github.workspace }}/bootstrap/libblood_runtime_blood.a
+      # Link the runtime built from current sources; bound golden workers.
+      GOLDEN_JOBS: "4"
       # Suppress build-time regression alarm (CI hardware differs from dev machine)
       BLOOD_NO_PERF_ALARM: 1
       # ubuntu-24.04 has 16 GB RAM. Parallel codegen (4 workers) drives
@@ -152,9 +152,10 @@ jobs:
           echo "Runtime: $(stat -c'%s bytes' bootstrap/libblood_runtime_blood.a)"
           file bootstrap/seed
 
-      - name: Build first_gen from seed
+      # Fixed commands and literal options only. No event data enters the shell.
+      - name: Build candidate runtime and first_gen from seed
         working-directory: src/selfhost
-        run: ./build_selfhost.sh build first_gen
+        run: ./build_selfhost.sh build first_gen --with-runtime
         timeout-minutes: 25
 
       - name: Run golden tests (first_gen)

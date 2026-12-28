@@ -1446,6 +1446,7 @@ Usage: ./build_selfhost.sh [command] [args] [-q|--quiet]
 
 Build:
   build first_gen     Build first_gen from seed compiler (bootstrap/seed)
+  build first_gen --with-runtime   First rebuild the runtime from source with the seed
   build first_gen --relink
                       Fast path: skip selfhost compilation, just re-run
                       clang-18 link against existing build/obj/*.o and
@@ -1518,11 +1519,11 @@ case "${1:-status}" in
             first_gen)
                 # Check for --relink flag anywhere in remaining args
                 _relink=false
+                _with_runtime=false
                 for _arg in "${@:3}"; do
-                    if [ "$_arg" = "--relink" ]; then
-                        _relink=true
-                    fi
+                    case "$_arg" in --relink) _relink=true ;; --with-runtime) _with_runtime=true ;; esac
                 done
+                if $_with_runtime; then build_candidate_runtime; fi
                 if $_relink; then
                     do_relink_first_gen
                 else
