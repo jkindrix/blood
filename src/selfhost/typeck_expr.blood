@@ -667,9 +667,11 @@ fn is_never_type_id(ty: type_intern.TyId) -> bool {
 /// Strips reference wrappers from a TyId for auto-dereference.
 pub fn strip_refs_id(ty: type_intern.TyId) -> type_intern.TyId {
     let interner = type_intern.type_interner();
-    let kind = interner.get(ty);
+    // get_copy: the recursive call may intern, which reallocates the
+    // interner Vec; a get() borrow would go stale across the recursion.
+    let kind = interner.get_copy(ty);
     match kind {
-        &type_intern.InternedTypeKind.Ref { inner, mutable: _ } => {
+        type_intern.InternedTypeKind.Ref { inner, mutable: _ } => {
             strip_refs_id(type_intern.TyId.new(inner.index))
         }
         _ => ty,
@@ -682,9 +684,10 @@ pub fn strip_refs_id(ty: type_intern.TyId) -> type_intern.TyId {
 /// not on the type structure being accessed.
 fn strip_ownership_id(ty: type_intern.TyId) -> type_intern.TyId {
     let interner = type_intern.type_interner();
-    let kind = interner.get(ty);
+    // get_copy: the recursive call may intern; see strip_refs_id.
+    let kind = interner.get_copy(ty);
     match kind {
-        &type_intern.InternedTypeKind.Ownership { qualifier: _, inner } => {
+        type_intern.InternedTypeKind.Ownership { qualifier: _, inner } => {
             strip_ownership_id(inner)
         }
         _ => ty,
@@ -720,8 +723,9 @@ fn is_float_type_id(checker: &typeck.TypeChecker, ty: type_intern.TyId) -> bool 
     // Unification may leave a variable that did not itself come from a float
     // literal as the representative, so compare each float literal's resolved
     // representative (the same test numeric defaulting uses).
-    match type_intern.type_interner().get(ty) {
-        &type_intern.InternedTypeKind.Infer(_) => {
+    // get_copy: the arm calls mk_infer, which may grow the interner Vec.
+    match type_intern.type_interner().get_copy(ty) {
+        type_intern.InternedTypeKind.Infer(_) => {
             for i in 0usize..checker.float_infer_ids.len() {
                 let lit_var = type_intern.type_interner().mk_infer(hir_def.TyVarId.new(checker.float_infer_ids[i]));
                 if checker.resolve(lit_var).index == ty.index {
@@ -1673,8 +1677,10 @@ fn infer_method_call(
     // receiver_var resolves to the concrete type and the correct impl
     // method is selected.
     let interner = type_intern.type_interner();
-    match interner.get(resolved_receiver) {
-        &type_intern.InternedTypeKind.Infer(var_id) => {
+    // get_copy: the arms below infer args and call fresh_infer, which grow
+    // the interner Vec; a get() borrow would go stale across them.
+    match interner.get_copy(resolved_receiver) {
+        type_intern.InternedTypeKind.Infer(var_id) => {
             // Recursive inference and fresh_infer may grow the interner.
             // Copy the key before either can invalidate this element view.
             let receiver_var = var_id.index;
@@ -1707,10 +1713,13 @@ fn infer_method_call(
                                                 if trait_info.methods[mi].name.index == method.symbol.index {
                                                     let ret_ty = trait_info.methods[mi].return_ty;
                                                     let ret_interner = type_intern.type_interner();
-                                                    let is_self_ref = match ret_interner.get(ret_ty) {
-                                                        &type_intern.InternedTypeKind.Infer(_) => true,
-                                                        &type_intern.InternedTypeKind.Param(_) => true,
-                                                        &type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
+                                                    // get_copy: unify() below may grow the
+                                                    // interner Vec; a get() borrow is
+                                                    // unsafe to read after that call.
+                                                    let is_self_ref = match ret_interner.get_copy(ret_ty) {
+                                                        type_intern.InternedTypeKind.Infer(_) => true,
+                                                        type_intern.InternedTypeKind.Param(_) => true,
+                                                        type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
                                                         _ => false,
                                                     };
                                                     if !is_self_ref {
@@ -1733,7 +1742,7 @@ fn infer_method_call(
             checker.record_pending_method_call(method.span.start, receiver_var, method.symbol, common.make_string(""), return_var);
             return return_ty;
         }
-        &type_intern.InternedTypeKind.Param(param_var_id) => {
+        type_intern.InternedTypeKind.Param(param_var_id) => {
             let receiver_var = param_var_id.index;
             // Generic-impl-body case: defer resolution to the mono pass.
             for i in 0usize..args.len() {
@@ -1762,10 +1771,13 @@ fn infer_method_call(
                                                 if trait_info.methods[mi].name.index == method.symbol.index {
                                                     let ret_ty = trait_info.methods[mi].return_ty;
                                                     let ret_interner = type_intern.type_interner();
-                                                    let is_self_ref = match ret_interner.get(ret_ty) {
-                                                        &type_intern.InternedTypeKind.Infer(_) => true,
-                                                        &type_intern.InternedTypeKind.Param(_) => true,
-                                                        &type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
+                                                    // get_copy: unify() below may grow the
+                                                    // interner Vec; a get() borrow is
+                                                    // unsafe to read after that call.
+                                                    let is_self_ref = match ret_interner.get_copy(ret_ty) {
+                                                        type_intern.InternedTypeKind.Infer(_) => true,
+                                                        type_intern.InternedTypeKind.Param(_) => true,
+                                                        type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
                                                         _ => false,
                                                     };
                                                     if !is_self_ref {

@@ -871,6 +871,54 @@ impl TypeInterner {
         }
     }
 
+    /// Returns an owned copy of the InternedTypeKind for a TyId.
+    /// Unlike get(), the result is not a borrow into self.types, so it stays
+    /// valid when append_type() grows (and reallocates) the types Vec during
+    /// the caller's subsequent interning. Use this at call sites that match
+    /// on the kind and then call code that may intern (infer_expr,
+    /// fresh_infer, unify, recursive substitution). Only Forall and
+    /// DynTrait carry Vec payloads; their elements are copied element-wise.
+    /// All other variants hold only Copy scalars (ids, indices, flags).
+    pub fn get_copy(self: &TypeInterner, id: TyId) -> InternedTypeKind {
+        let idx = id.index as usize;
+        if idx >= self.types.len() {
+            panic("ICE: TyId index out of bounds in TypeInterner.get_copy");
+        }
+        match &self.types[idx] {
+            &InternedTypeKind.Primitive(ref prim) => InternedTypeKind.Primitive(*prim),
+            &InternedTypeKind.Tuple(list) => InternedTypeKind.Tuple(list),
+            &InternedTypeKind.Array { element, size } => InternedTypeKind.Array { element, size },
+            &InternedTypeKind.Slice { element } => InternedTypeKind.Slice { element },
+            &InternedTypeKind.Ref { inner, mutable } => InternedTypeKind.Ref { inner, mutable },
+            &InternedTypeKind.Ptr { inner, mutable } => InternedTypeKind.Ptr { inner, mutable },
+            &InternedTypeKind.Fn { params, ret, effects } => InternedTypeKind.Fn { params, ret, effects },
+            &InternedTypeKind.Closure { def_id, params, ret } => InternedTypeKind.Closure { def_id, params, ret },
+            &InternedTypeKind.Adt { def_id, args } => InternedTypeKind.Adt { def_id, args },
+            &InternedTypeKind.Infer(var_id) => InternedTypeKind.Infer(var_id),
+            &InternedTypeKind.Param(var_id) => InternedTypeKind.Param(var_id),
+            &InternedTypeKind.Record { fields, ref row_var } => InternedTypeKind.Record { fields, row_var: *row_var },
+            &InternedTypeKind.Forall { ref params, body } => {
+                let mut copied_params: Vec<hir_def.TyVarId> = Vec.new();
+                for i in 0usize..params.len() {
+                    copied_params.push(params[i]);
+                }
+                InternedTypeKind.Forall { params: copied_params, body }
+            }
+            &InternedTypeKind.Range { element, inclusive } => InternedTypeKind.Range { element, inclusive },
+            &InternedTypeKind.DynTrait { trait_id, ref auto_traits } => {
+                let mut copied_auto: Vec<hir_def.DefId> = Vec.new();
+                for i in 0usize..auto_traits.len() {
+                    copied_auto.push(auto_traits[i]);
+                }
+                InternedTypeKind.DynTrait { trait_id, auto_traits: copied_auto }
+            }
+            &InternedTypeKind.Never => InternedTypeKind.Never,
+            &InternedTypeKind.Error => InternedTypeKind.Error,
+            &InternedTypeKind.Ownership { ref qualifier, inner } => InternedTypeKind.Ownership { qualifier: *qualifier, inner },
+            &InternedTypeKind.Projection { base_var, trait_def, assoc_name } => InternedTypeKind.Projection { base_var, trait_def, assoc_name },
+        }
+    }
+
     /// Read a binding key by value without making the entire type escape
     /// through get() on every step of an inference chain.
     pub fn infer_var(self: &TypeInterner, id: TyId) -> Option<hir_def.TyVarId> {

@@ -279,60 +279,62 @@ fn substitute_params_core_id(ty_id: type_intern.TyId, subst: &TypeParamSubst, ca
         return ty_id;
     }
     let interner = type_intern.type_interner();
-    let kind = interner.get(ty_id);
+    // get_copy: every arm below recurses or interns, which can reallocate
+    // the interner Vec; a get() borrow would go stale across those calls.
+    let kind = interner.get_copy(ty_id);
     match kind {
-        &type_intern.InternedTypeKind.Param(var_id) => {
+        type_intern.InternedTypeKind.Param(var_id) => {
             match subst.lookup_id(var_id.index) {
                 Option.Some(concrete_id) => concrete_id,
                 Option.None => ty_id,
             }
         }
-        &type_intern.InternedTypeKind.Primitive(_) => ty_id,
-        &type_intern.InternedTypeKind.Never => ty_id,
-        &type_intern.InternedTypeKind.Error => ty_id,
-        &type_intern.InternedTypeKind.Infer(var_id) => {
+        type_intern.InternedTypeKind.Primitive(_) => ty_id,
+        type_intern.InternedTypeKind.Never => ty_id,
+        type_intern.InternedTypeKind.Error => ty_id,
+        type_intern.InternedTypeKind.Infer(var_id) => {
             // Also substitute Infer variables — Blood HIR uses Infer for type parameters
             match subst.lookup_id(var_id.index) {
                 Option.Some(concrete_id) => concrete_id,
                 Option.None => ty_id,
             }
         }
-        &type_intern.InternedTypeKind.Tuple(list_id) => {
+        type_intern.InternedTypeKind.Tuple(list_id) => {
             let new_list = substitute_ty_list_id(list_id, subst, capture_avoid, depth + 1);
             type_intern.type_interner().intern(type_intern.InternedTypeKind.Tuple(new_list))
         }
-        &type_intern.InternedTypeKind.Array { element, size } => {
+        type_intern.InternedTypeKind.Array { element, size } => {
             let new_elem = substitute_params_core_id(element, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_array(new_elem, size)
         }
-        &type_intern.InternedTypeKind.Slice { element } => {
+        type_intern.InternedTypeKind.Slice { element } => {
             let new_elem = substitute_params_core_id(element, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_slice(new_elem)
         }
-        &type_intern.InternedTypeKind.Ref { inner, mutable } => {
+        type_intern.InternedTypeKind.Ref { inner, mutable } => {
             let new_inner = substitute_params_core_id(inner, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_ref(new_inner, mutable)
         }
-        &type_intern.InternedTypeKind.Ptr { inner, mutable } => {
+        type_intern.InternedTypeKind.Ptr { inner, mutable } => {
             let new_inner = substitute_params_core_id(inner, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_ptr(new_inner, mutable)
         }
-        &type_intern.InternedTypeKind.Adt { def_id, args } => {
+        type_intern.InternedTypeKind.Adt { def_id, args } => {
             let new_args = substitute_ty_list_id(args, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_adt(def_id, new_args)
         }
-        &type_intern.InternedTypeKind.Fn { params, ret, effects } => {
+        type_intern.InternedTypeKind.Fn { params, ret, effects } => {
             let new_params = substitute_ty_list_id(params, subst, capture_avoid, depth + 1);
             let new_ret = substitute_params_core_id(ret, subst, capture_avoid, depth + 1);
             let new_effects = substitute_effect_row_core_id(effects, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_fn(new_params, new_ret, new_effects)
         }
-        &type_intern.InternedTypeKind.Closure { def_id, params, ret } => {
+        type_intern.InternedTypeKind.Closure { def_id, params, ret } => {
             let new_params = substitute_ty_list_id(params, subst, capture_avoid, depth + 1);
             let new_ret = substitute_params_core_id(ret, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_closure(def_id, new_params, new_ret)
         }
-        &type_intern.InternedTypeKind.Record { fields, ref row_var } => {
+        type_intern.InternedTypeKind.Record { fields, ref row_var } => {
             let rv = *row_var;
             let new_fields = substitute_record_fields_id(fields, subst, capture_avoid, depth + 1);
             type_intern.type_interner().intern(type_intern.InternedTypeKind.Record {
@@ -340,7 +342,7 @@ fn substitute_params_core_id(ty_id: type_intern.TyId, subst: &TypeParamSubst, ca
                 row_var: rv,
             })
         }
-        &type_intern.InternedTypeKind.Forall { ref params, body } => {
+        type_intern.InternedTypeKind.Forall { ref params, body } => {
             // Copy params vec before dropping interner borrow
             let param_count = params.len();
             let mut copied_params: Vec<hir_def.TyVarId> = Vec.new();
@@ -382,15 +384,15 @@ fn substitute_params_core_id(ty_id: type_intern.TyId, subst: &TypeParamSubst, ca
                 })
             }
         }
-        &type_intern.InternedTypeKind.Ownership { qualifier, inner } => {
+        type_intern.InternedTypeKind.Ownership { qualifier, inner } => {
             let new_inner = substitute_params_core_id(inner, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_ownership(qualifier, new_inner)
         }
-        &type_intern.InternedTypeKind.Range { element, inclusive } => {
+        type_intern.InternedTypeKind.Range { element, inclusive } => {
             let new_elem = substitute_params_core_id(element, subst, capture_avoid, depth + 1);
             type_intern.type_interner().mk_range(new_elem, inclusive)
         }
-        &type_intern.InternedTypeKind.DynTrait { trait_id, ref auto_traits } => {
+        type_intern.InternedTypeKind.DynTrait { trait_id, ref auto_traits } => {
             let auto_count = auto_traits.len();
             let mut copied_auto: Vec<hir_def.DefId> = Vec.new();
             for i in 0usize..auto_count {
@@ -401,7 +403,7 @@ fn substitute_params_core_id(ty_id: type_intern.TyId, subst: &TypeParamSubst, ca
                 auto_traits: copied_auto,
             })
         }
-        &type_intern.InternedTypeKind.Projection { base_var: _, trait_def: _, assoc_name: _ } => {
+        type_intern.InternedTypeKind.Projection { base_var: _, trait_def: _, assoc_name: _ } => {
             // Projection types (T.Item) are resolved during monomorphization,
             // not during param substitution. Return unchanged.
             ty_id
