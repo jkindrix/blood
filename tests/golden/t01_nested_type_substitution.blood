@@ -1,0 +1,31 @@
+// Test: share concrete tuple types across a call, a Vec and a destructure.
+// A later instantiation of the same signature must still infer its own T.
+// EXPECT: 10
+// EXPECT: 42
+
+fn point<T>(x: i32, y: T) -> (i32, T) {
+    (x, y)
+}
+
+fn at(points: &Vec<(i32, i32)>, index: usize) -> (i32, i32) {
+    points[index]
+}
+
+fn main() -> i32 {
+    let mut points: Vec<(i32, i32)> = Vec.new();
+    points.push(point(10, 20i32));
+    points.push(point(30, 42i32));
+    let a = at(&points, 0usize);
+    let b = at(&points, 1usize);
+    let route = ((a, b), (b, a));
+    let (outbound, inbound) = route;
+    let (start, end) = outbound;
+    let (back, home) = inbound;
+    let (x, y) = end;
+    let (index, valid) = point(start.0, true);
+    if !valid { return 1; }
+    println_int(index);
+    println_int(y);
+    if back.0 != x || home.1 != start.1 { return 2; }
+    0
+}

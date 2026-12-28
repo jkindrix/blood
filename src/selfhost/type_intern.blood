@@ -623,6 +623,8 @@ fn effect_rows_equal(a: &InternedEffectRow, b: &InternedEffectRow) -> bool {
 pub struct TypeInterner {
     /// Interned types. TyId.index -> InternedTypeKind.
     types: Vec<InternedTypeKind>,
+    /// Structural property of each immutable type, independent of any SubstTable.
+    subst_needed: Vec<bool>,
     /// Hash-based dedup index for types.
     type_hash_index: hashmap.HashMapU64U32,
 
@@ -648,6 +650,7 @@ impl TypeInterner {
     pub fn new() -> TypeInterner {
         let mut interner = TypeInterner {
             types: Vec.new(),
+            subst_needed: Vec.new(),
             type_hash_index: hashmap.HashMapU64U32.with_capacity(1024),
             ty_list_meta: Vec.new(),
             ty_list_data: Vec.new(),
@@ -715,9 +718,64 @@ impl TypeInterner {
     /// Internal helper: pushes a type and registers its hash.
     fn push_type(self: &mut TypeInterner, kind: InternedTypeKind) {
         let hash = hash_interned_type_kind(&kind);
+        let needed = self.kind_may_need_subst(&kind);
+        let index = self.append_type(kind, needed);
+        self.type_hash_index.insert(hash, index);
+    }
+
+    /// Keep both vectors in TyId order and grow them in the same region.
+    fn append_type(self: &mut TypeInterner, kind: InternedTypeKind, needed: bool) -> u32 {
         let index = self.types.len() as u32;
         self.types.push(kind);
-        self.type_hash_index.insert(hash, index);
+        self.subst_needed.push(needed);
+        index
+    }
+
+    /// False guarantees that applying type substitutions is the identity.
+    pub fn may_need_subst(self: &TypeInterner, id: TyId) -> bool {
+        // Unknown IDs must still go through the normal bounds check.
+        let idx = id.index as usize;
+        idx >= self.subst_needed.len() || self.subst_needed[idx]
+    }
+
+    fn list_may_need_subst(self: &TypeInterner, list: TyListId) -> bool {
+        for i in 0usize..self.ty_list_len(list) {
+            if self.may_need_subst(self.get_ty_list_element(list, i)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Children are already interned, so inspect only immediate edges, not
+    /// the expanded type tree. Keep records and nonempty effect rows on the
+    /// structural path: their fields or effect arguments can contain variables.
+    fn kind_may_need_subst(self: &TypeInterner, kind: &InternedTypeKind) -> bool {
+        match kind {
+            &InternedTypeKind.Infer(_) => true,
+            &InternedTypeKind.Param(_) => true,
+            &InternedTypeKind.Primitive(_) => false,
+            &InternedTypeKind.Never => false,
+            &InternedTypeKind.Error => false,
+            &InternedTypeKind.Tuple(list) => self.list_may_need_subst(list),
+            &InternedTypeKind.Adt { def_id: _, args } => self.list_may_need_subst(args),
+            &InternedTypeKind.Array { element, size: _ } => self.may_need_subst(element),
+            &InternedTypeKind.Slice { element } => self.may_need_subst(element),
+            &InternedTypeKind.Range { element, inclusive: _ } => self.may_need_subst(element),
+            &InternedTypeKind.Ref { inner, mutable: _ } => self.may_need_subst(inner),
+            &InternedTypeKind.Ptr { inner, mutable: _ } => self.may_need_subst(inner),
+            &InternedTypeKind.Ownership { qualifier: _, inner } => self.may_need_subst(inner),
+            &InternedTypeKind.Forall { params: _, body } => self.may_need_subst(body),
+            &InternedTypeKind.Fn { params, ret, effects } => {
+                effects.index != 0 || self.may_need_subst(ret) || self.list_may_need_subst(params)
+            }
+            &InternedTypeKind.Closure { def_id: _, params, ret } => {
+                self.may_need_subst(ret) || self.list_may_need_subst(params)
+            }
+            &InternedTypeKind.Record { fields: _, row_var: _ } => true,
+            &InternedTypeKind.Projection { base_var: _, trait_def: _, assoc_name: _ } => true,
+            &InternedTypeKind.DynTrait { trait_id: _, auto_traits: _ } => false,
+        }
     }
 
     // SOUND-04 note: a pre-allocation hook for interner Vec capacity
@@ -746,12 +804,12 @@ impl TypeInterner {
                 if is_parallel_phase() {
                     panic("ICE [sound-04]: TypeInterner.intern (hash-miss path) pushed to .types during parallel codegen — pre-pass missed this type");
                 }
+                let needed = self.kind_may_need_subst(&kind);
                 // Deactivate the current region so Vec/HashMap growth allocations
                 // go to the parent region (or global allocator), NOT a transient
                 // region like mir_region that will be reset between functions.
                 let saved_region = region_deactivate_get();
-                let index = self.types.len() as u32;
-                self.types.push(kind);
+                let index = self.append_type(kind, needed);
                 self.type_hash_index.insert(hash, index);
                 if saved_region != 0 { region_activate(saved_region); }
                 return TyId.new(index);
@@ -769,9 +827,9 @@ impl TypeInterner {
         if is_parallel_phase() {
             panic("ICE [sound-04]: TypeInterner.intern (hash-collision path) pushed to .types during parallel codegen — pre-pass missed this type");
         }
+        let needed = self.kind_may_need_subst(&kind);
         let saved_region = region_deactivate_get();
-        let index = self.types.len() as u32;
-        self.types.push(kind);
+        let index = self.append_type(kind, needed);
         if saved_region != 0 { region_activate(saved_region); }
         TyId.new(index)
     }
@@ -810,6 +868,19 @@ impl TypeInterner {
             &self.types[idx]
         } else {
             panic("ICE: TyId index out of bounds in TypeInterner.get")
+        }
+    }
+
+    /// Read a binding key by value without making the entire type escape
+    /// through get() on every step of an inference chain.
+    pub fn infer_var(self: &TypeInterner, id: TyId) -> Option<hir_def.TyVarId> {
+        let idx = id.index as usize;
+        if idx >= self.types.len() {
+            panic("ICE: TyId index out of bounds in TypeInterner.get");
+        }
+        match &self.types[idx] {
+            &InternedTypeKind.Infer(var_id) => Option.Some(var_id),
+            _ => Option.None,
         }
     }
 
@@ -2128,7 +2199,8 @@ pub fn type_interner() -> &mut TypeInterner {
         match &mut GLOBAL_TYPE_INTERNER {
             &mut Option.Some(ref mut interner) => interner,
             &mut Option.None => {
-                GLOBAL_TYPE_INTERNER = Option.Some(TypeInterner.new());
+                // Keep initializer temporaries off the entry path of every lookup.
+                init_type_interner();
                 match &mut GLOBAL_TYPE_INTERNER {
                     &mut Option.Some(ref mut interner) => interner,
                     &mut Option.None => {

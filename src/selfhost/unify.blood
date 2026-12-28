@@ -1409,42 +1409,39 @@ fn record_fields_to_id(fields: &Vec<hir_ty.RecordField>) -> type_intern.RecordFi
 pub fn apply_substs_id(table: &SubstTable, ty_id: type_intern.TyId) -> type_intern.TyId {
     let interner = type_intern.type_interner();
 
-    // Phase 1 + Phase 2 share a single kind reference so the common
-    // concrete-type case does ONE interner.get() instead of two. The
-    // previous code looked up `current` at both the top of the chase
-    // loop AND again before the structural match below.
     let mut current = ty_id;
-    let mut kind = interner.get(current);
     let mut depth: i32 = 0;
-    // Iteratively chase Infer chains (loop, not recursion, to prevent
-    // stack overflow on circular bindings).
-    while true {
-        match kind {
-            &type_intern.InternedTypeKind.Infer(var_id) => {
+    // Chase Infer chains iteratively. A closed type stays closed even when
+    // bindings change, so don't fetch its kind or expand its shared subtrees.
+    while interner.may_need_subst(current) {
+        match interner.infer_var(current) {
+            Option.Some(var_id) => {
                 match table.lookup_ty_id(var_id) {
                     Option.Some(resolved_id) => {
                         depth += 1;
                         if depth > 1000 {
-                            break;
+                            return current;
                         }
                         current = resolved_id;
-                        kind = interner.get(current);
                     }
-                    Option.None => { break; }
+                    Option.None => { return current; }
                 }
             }
-            _ => { break; }
+            Option.None => {
+                return apply_structural_substs_id(table, current, interner.get(current));
+            }
         }
     }
+    current
+}
 
-    // Phase 2: Structural substitution on the resolved type.
-    //
-    // Perf: for every branch that recurses into sub-types, check whether
-    // the recursive call returned the SAME TyId. If all sub-results are
-    // identical to the originals, the whole type is unchanged and we can
-    // return `current` without allocating a new interned type. This is
-    // the dominant case for concrete types (no Infer/Param anywhere in
-    // the tree), which are most of what infer_expr walks.
+/// Keep the structural walk's entry allocations off the common path.
+/// Unbound children may still be unchanged; only rebuild changed parents.
+fn apply_structural_substs_id(
+    table: &SubstTable,
+    current: type_intern.TyId,
+    kind: &type_intern.InternedTypeKind,
+) -> type_intern.TyId {
     match kind {
         &type_intern.InternedTypeKind.Infer(_) => current,
         &type_intern.InternedTypeKind.Primitive(_) => current,
@@ -1794,16 +1791,6 @@ pub fn unify_id(
     unify_resolved_id(table, unifier, a_resolved, b_resolved, span)
 }
 
-/// Helper: extracts TyVarId if this TyId is an Infer type, otherwise None.
-fn extract_infer_var(ty_id: type_intern.TyId) -> Option<hir_def.TyVarId> {
-    let interner = type_intern.type_interner();
-    let kind = interner.get(ty_id);
-    match kind {
-        &type_intern.InternedTypeKind.Infer(var_id) => Option.Some(var_id),
-        _ => Option.None,
-    }
-}
-
 /// Helper: returns true if this TyId is Error.
 fn is_error_id(ty_id: type_intern.TyId) -> bool {
     let interner = type_intern.type_interner();
@@ -1854,8 +1841,9 @@ fn unify_resolved_id(
     }
 
     // Phase 1: Handle inference variables on either side
-    let a_var = extract_infer_var(a);
-    let b_var = extract_infer_var(b);
+    let interner = type_intern.type_interner();
+    let a_var = interner.infer_var(a);
+    let b_var = interner.infer_var(b);
 
     match a_var {
         Option.Some(var_a) => {
