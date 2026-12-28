@@ -1,0 +1,452 @@
+// A source outline, not a compiler driver. Only the explicitly named file is read.
+mod common;
+mod token;
+mod lexer;
+mod input;
+
+struct Part {
+    kind: token.TokenKind,
+    span: common.Span,
+    // For an opening delimiter, the index AFTER its matching close.
+    next: usize,
+}
+
+fn problem(span: common.Span, message: &str) -> bool {
+    common.eprint_wrap_u32("context: line ", span.line, ": ");
+    eprintln_str(message);
+    false
+}
+
+// The lexer also returns literal tokens at EOF without a closing quote.
+fn closed(source: &str, k: token.TokenKind, span: common.Span) -> bool {
+    let b = source.as_bytes();
+    if k == token.TokenKind.RawStringLit {
+        let mut hashes: usize = 0;
+        while b[span.start + 1 + hashes] == 35 { hashes += 1; }
+        if span.len() < 3 + hashes * 2 || b[span.end - hashes - 1] != 34 { return false; }
+        for i in (span.end - hashes)..span.end {
+            if b[i] != 35 { return false; }
+        }
+    } else if k == token.TokenKind.StringLit || k == token.TokenKind.ByteStringLit || k == token.TokenKind.CharLit {
+        let quote: u8 = if k == token.TokenKind.CharLit { 39u8 } else { 34u8 };
+        let min: usize = if k == token.TokenKind.StringLit { 2usize } else { 3usize };
+        if span.len() < min || b[span.end - 1] != quote { return false; }
+        let mut i = span.end - 1;
+        while i > span.start && b[i - 1] == 92 { i -= 1; }
+        return (span.end - 1 - i) % 2 == 0;
+    }
+    true
+}
+
+fn tokenize(source: &str, parts: &mut Vec<Part>) -> bool {
+    let mut lex = lexer.Lexer.new(source);
+    let mut stack: Vec<usize> = Vec.new();
+    loop {
+        let tok = lex.next_token();
+        let k = tok.kind;
+        let i = parts.len();
+        if k == token.TokenKind.Error || !closed(source, k, tok.span) {
+            return problem(tok.span, "invalid token or unterminated comment/literal");
+        }
+        if k == token.TokenKind.LParen || k == token.TokenKind.LBracket || k == token.TokenKind.LBrace {
+            stack.push(i);
+        } else if k == token.TokenKind.RParen || k == token.TokenKind.RBracket || k == token.TokenKind.RBrace {
+            if stack.len() == 0 { return problem(tok.span, "unexpected closing delimiter"); }
+            let start = stack[stack.len() - 1];
+            stack.pop();
+            let left = parts[start].kind;
+            if (k == token.TokenKind.RParen && left != token.TokenKind.LParen)
+                || (k == token.TokenKind.RBracket && left != token.TokenKind.LBracket)
+                || (k == token.TokenKind.RBrace && left != token.TokenKind.LBrace) {
+                return problem(tok.span, "mismatched delimiters");
+            }
+            parts[start].next = i + 1;
+        }
+        parts.push(Part { kind: k, span: tok.span, next: i + 1 });
+        if k == token.TokenKind.Eof { break; }
+    }
+    if stack.len() > 0 { return problem(parts[stack[stack.len() - 1]].span, "unclosed delimiter"); }
+    true
+}
+
+// Only in type positions: '<' in a contract or a body may be a comparison.
+fn after_angles(parts: &Vec<Part>, start: usize, limit: usize) -> usize {
+    let mut i = start;
+    let mut depth: i32 = 0;
+    while i < limit {
+        let k = parts[i].kind;
+        if k == token.TokenKind.Lt { depth += 1; }
+        if k == token.TokenKind.Gt { depth -= 1; }
+        if k == token.TokenKind.Shr { depth -= 2; }
+        if depth < 0 || k == token.TokenKind.Semi { return limit; }
+        i = parts[i].next;
+        if depth == 0 { return i; }
+    }
+    limit
+}
+
+// Check parameter boundaries without interpreting patterns or types. Commas
+// inside destructuring, callbacks, generics and effect rows are not separators.
+fn parameters(p: &Vec<Part>, open: usize) -> bool {
+    let close = p[open].next - 1;
+    let mut first = open + 1;
+    let mut i = first;
+    let mut typed = false;
+    while i <= close {
+        let k = p[i].kind;
+        if k == token.TokenKind.Comma || i == close {
+            if first == i { return i == close; }
+            if !typed && p[i - 1].kind != token.TokenKind.SelfLower { return false; }
+            if i == close { return true; }
+            first = i + 1;
+            typed = false;
+        } else if k == token.TokenKind.Colon {
+            if typed || i == first || i + 1 == close || p[i + 1].kind == token.TokenKind.Comma { return false; }
+            typed = true;
+        }
+        if k == token.TokenKind.Lt { i = after_angles(p, i, close + 1); }
+        else { i = p[i].next; }
+    }
+    false
+}
+
+fn clause(k: token.TokenKind) -> bool {
+    k == token.TokenKind.Requires || k == token.TokenKind.Ensures || k == token.TokenKind.Invariant
+        || k == token.TokenKind.Decreases || k == token.TokenKind.Where
+}
+
+// At header depth these start another item. In particular `fn name` is a
+// declaration, but `fn(...)` can legitimately appear inside a signature.
+fn starts_item(p: &Vec<Part>, i: usize) -> bool {
+    let k = p[i].kind;
+    k == token.TokenKind.Pub || k == token.TokenKind.Use || k == token.TokenKind.Mod
+        || k == token.TokenKind.Struct || k == token.TokenKind.Enum || k == token.TokenKind.Trait
+        || k == token.TokenKind.Type || k == token.TokenKind.Effect || k == token.TokenKind.Impl
+        || k == token.TokenKind.Const || k == token.TokenKind.Static || k == token.TokenKind.Op
+        || (k == token.TokenKind.Fn && p[i + 1].kind != token.TokenKind.LParen)
+}
+
+// Reach the underlying type without mistaking a referenced record for a body
+// or a reference qualifier for part of an impl's name.
+fn type_head(p: &Vec<Part>, start: usize) -> usize {
+    let mut i = start;
+    loop {
+        let k = p[i].kind;
+        if k == token.TokenKind.And {
+            i += 1;
+            if p[i].kind == token.TokenKind.Lifetime { i += 1; }
+            if p[i].kind == token.TokenKind.Mut { i += 1; }
+        } else if k == token.TokenKind.Star
+            && (p[i + 1].kind == token.TokenKind.Const || p[i + 1].kind == token.TokenKind.Mut) {
+            i += 2;
+        } else if k == token.TokenKind.Linear || k == token.TokenKind.Affine {
+            i += 1;
+        } else { break; }
+    }
+    i
+}
+
+fn path_start(k: token.TokenKind) -> bool {
+    k.can_be_ident() || k == token.TokenKind.Crate || k == token.TokenKind.Super
+        || k == token.TokenKind.SelfLower || k == token.TokenKind.SelfUpper
+}
+
+struct Header {
+    keyword: usize,
+    name: String,
+    span: common.Span,
+    end: usize,
+    terminator: usize,
+    effects: String,
+}
+
+struct Query<'src> {
+    source: &'src str,
+    parts: Vec<Part>,
+    target: &'src str,
+}
+
+impl<'src> Query<'src> {
+    // Half-open token range. Preserve spelling and interior whitespace/comments.
+    fn text(self: &Self, start: usize, end: usize) -> String {
+        input.slice(self.source, self.parts[start].span.start, self.parts[end - 1].span.end)
+    }
+
+    // Collect only path components. Generic arguments, whitespace and comments
+    // stay in the original impl signature, not in the lookup key.
+    fn impl_path(self: &Self, start: usize, limit: usize, path: &mut String) -> usize {
+        let p = &self.parts;
+        let mut i = type_head(p, start);
+        while i < limit {
+            if !path_start(p[i].kind) { return limit; }
+            if path.len() > 0 { path.push('.'); }
+            path.push_str(self.text(i, i + 1).as_str());
+            i += 1;
+            if p[i].kind == token.TokenKind.Lt { i = after_angles(p, i, limit); }
+            if p[i].kind != token.TokenKind.Dot { break; }
+            i += 1;
+        }
+        i
+    }
+
+    // limit is always an existing token: EOF or the enclosing '}'.
+    fn header(self: &Self, start: usize, limit: usize) -> Option<Header> {
+        let p = &self.parts;
+        let mut key = start;
+        if p[key].kind == token.TokenKind.Const && (p[key + 1].kind == token.TokenKind.Fn
+            || p[key + 1].kind == token.TokenKind.Fiber || p[key + 1].kind == token.TokenKind.AtUnsafe) { key += 1; }
+        if p[key].kind == token.TokenKind.Fiber || p[key].kind == token.TokenKind.AtUnsafe {
+            if p[key].kind == token.TokenKind.Fiber { key += 1; }
+            if p[key].kind == token.TokenKind.AtUnsafe { key += 1; }
+            if p[key].kind != token.TokenKind.Fn { return Option.None; }
+        }
+        if p[key].kind == token.TokenKind.Deep || p[key].kind == token.TokenKind.Shallow {
+            key += 1;
+            if p[key].kind != token.TokenKind.Handler { return Option.None; }
+        }
+        let kind = p[key].kind;
+        let callable = kind == token.TokenKind.Fn || kind == token.TokenKind.Op;
+        let binding = kind == token.TokenKind.Const || kind == token.TokenKind.Static;
+        let simple = binding || kind == token.TokenKind.Type;
+        let is_impl = kind == token.TokenKind.Impl;
+        if !callable && !simple && !is_impl && kind != token.TokenKind.Struct && kind != token.TokenKind.Enum
+            && kind != token.TokenKind.Trait && kind != token.TokenKind.Effect && kind != token.TokenKind.Handler
+            && kind != token.TokenKind.Mod && kind != token.TokenKind.Bridge && kind != token.TokenKind.Macro {
+            return Option.None;
+        }
+        let mut i = key + 1;
+        if kind == token.TokenKind.Bridge && p[i].kind == token.TokenKind.StringLit { i += 1; }
+        if kind == token.TokenKind.Static && p[i].kind == token.TokenKind.Mut { i += 1; }
+        if is_impl && p[i].kind == token.TokenKind.Lt { i = after_angles(p, i, limit); }
+        let span = p[i].span;
+        let mut name = String.new();
+        if is_impl {
+            i = self.impl_path(i, limit, &mut name);
+            if p[i].kind == token.TokenKind.For {
+                // In `impl a.Trait<X> for b.Type<X>` only b.Type owns the members.
+                name = String.new();
+                i = self.impl_path(i + 1, limit, &mut name);
+            }
+            if p[i].kind != token.TokenKind.Where && p[i].kind != token.TokenKind.LBrace { return Option.None; }
+        } else {
+            if !p[i].kind.can_be_ident() { return Option.None; }
+            name = self.text(i, i + 1);
+            i += 1;
+            if p[i].kind == token.TokenKind.Lt { i = after_angles(p, i, limit); }
+        }
+        if callable {
+            if p[i].kind != token.TokenKind.LParen || !parameters(p, i) { return Option.None; }
+            i = p[i].next;
+            let next = p[i].kind;
+            if kind == token.TokenKind.Op && next != token.TokenKind.Arrow { return Option.None; }
+            if next != token.TokenKind.Arrow && next != token.TokenKind.Slash && next != token.TokenKind.LBrace
+                && next != token.TokenKind.Semi && !clause(next) { return Option.None; }
+        }
+        if binding && (p[i].kind != token.TokenKind.Colon || p[i + 1].kind == token.TokenKind.Eq) {
+            return Option.None;
+        }
+        if kind == token.TokenKind.Handler && (p[i].kind != token.TokenKind.For || !path_start(p[i + 1].kind)) {
+            return Option.None;
+        }
+
+        let mut effects = String.new();
+        let mut callbacks: usize = 0;
+        let mut in_clause = false;
+        let mut in_contract = false;
+        let mut end = limit;
+        while i < limit {
+            let k = p[i].kind;
+            let prev = p[i - 1].kind;
+            // `*const T` is a pointer type, not a new constant declaration.
+            if starts_item(p, i) && !(prev == token.TokenKind.Star && k == token.TokenKind.Const) { return Option.None; }
+            if k == token.TokenKind.Semi || (k == token.TokenKind.LBrace && !simple) {
+                if prev == token.TokenKind.Arrow || prev == token.TokenKind.Eq || prev == token.TokenKind.Colon { return Option.None; }
+                if binding && end == limit { return Option.None; }
+                if kind == token.TokenKind.Op && k != token.TokenKind.Semi { return Option.None; }
+                if k == token.TokenKind.Semi && !simple && !callable && kind != token.TokenKind.Struct && kind != token.TokenKind.Mod {
+                    return Option.None;
+                }
+                if end == limit { end = i; }
+                return Option.Some(Header { keyword: key, name, span, end, terminator: i, effects });
+            }
+            if clause(k) {
+                in_clause = true;
+                // Contracts contain comparisons; `where` returns to type syntax.
+                in_contract = k != token.TokenKind.Where;
+            }
+            if binding && k == token.TokenKind.Eq && end == limit { end = i; }
+            // A slash on an unparenthesized function return type belongs to
+            // the innermost callback first (parser_type.parse_fn_type).
+            if k == token.TokenKind.Fn && !in_clause && callable { callbacks += 1; }
+            if k == token.TokenKind.Arrow && callable && !in_clause {
+                i = type_head(p, i + 1);
+                let head = p[i].kind;
+                if head == token.TokenKind.Semi || head == token.TokenKind.Slash || clause(head) { return Option.None; }
+                if head == token.TokenKind.LBrace { i = p[i].next; }
+            } else if k == token.TokenKind.Slash && !in_clause && (callable || kind == token.TokenKind.Handler) {
+                let row = p[i + 1].kind;
+                if row != token.TokenKind.LBrace && row != token.TokenKind.Pure && !row.can_be_ident() { return Option.None; }
+                let stop = p[i + 1].next;
+                if callbacks > 0 { callbacks -= 1; }
+                else if effects.len() > 0 { return Option.None; }
+                else { effects = self.text(i, stop); }
+                i = stop;
+            } else if k == token.TokenKind.Lt && !in_contract && end == limit {
+                i = after_angles(p, i, limit);
+            } else {
+                i = p[i].next;
+            }
+        }
+        Option.None
+    }
+
+    fn emit(self: &Self, out: &mut String, h: &Header, start: usize, name: &str, docs: &str, impl_sig: &str) {
+        let span = h.span;
+        let mut line_start = span.start;
+        let bytes = self.source.as_bytes();
+        while line_start > 0 && bytes[line_start - 1] != 10 { line_start -= 1; }
+        if out.len() > 0 { out.push(','); }
+        out.push_str("{\"name\":");
+        input.quote(out, name);
+        out.push_str(",\"kind\":");
+        input.quote(out, self.text(h.keyword, h.keyword + 1).as_str());
+        out.push_str(",\"line\":");
+        common.append_u32(out, span.line);
+        out.push_str(",\"column\":");
+        common.append_u32(out, (span.start - line_start + 1) as u32);
+        out.push_str(",\"signature\":");
+        input.quote(out, self.text(start, h.end).as_str());
+        out.push_str(",\"visibility\":");
+        if self.parts[start].kind == token.TokenKind.Pub {
+            let mut stop = start + 1;
+            if self.parts[stop].kind == token.TokenKind.LParen { stop = self.parts[stop].next; }
+            input.quote(out, self.text(start, stop).as_str());
+        } else { out.push_str("null"); }
+        out.push_str(",\"effects\":");
+        if h.effects.len() > 0 { input.quote(out, h.effects.as_str()); } else { out.push_str("null"); }
+        if docs.len() > 0 {
+            out.push_str(",\"docs\":");
+            input.quote(out, docs);
+        }
+        if impl_sig.len() > 0 {
+            out.push_str(",\"impl\":");
+            input.quote(out, impl_sig);
+        }
+        out.push('}');
+    }
+
+    fn walk(self: &Self, out: &mut String, begin: usize, limit: usize, scope: &str, impl_sig: &str, depth: u32) -> bool {
+        let p = &self.parts;
+        if depth > 64 { return problem(p[begin].span, "too many nested scopes"); }
+        let mut i = begin;
+        while i < limit {
+            let mut docs = String.new();
+            let mut lines: usize = 0;
+            while p[i].kind == token.TokenKind.DocComment || p[i].kind == token.TokenKind.Hash {
+                if p[i].kind == token.TokenKind.DocComment {
+                    let bytes = self.source.as_bytes();
+                    let mut a = p[i].span.start + 3;
+                    let mut b = p[i].span.end;
+                    if a < b && bytes[a] == 32 { a += 1; }
+                    if b > a && bytes[b - 1] == 13 { b -= 1; }
+                    if lines > 0 { docs.push('\n'); }
+                    docs.push_str(input.slice(self.source, a, b).as_str());
+                    lines += 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                    if p[i].kind == token.TokenKind.Not { i += 1; }
+                    if p[i].kind != token.TokenKind.LBracket { return problem(p[i].span, "expected attribute"); }
+                    i = p[i].next;
+                }
+            }
+            let start = i;
+            if p[i].kind == token.TokenKind.Pub {
+                i += 1;
+                if p[i].kind == token.TokenKind.LParen { i = p[i].next; }
+            }
+            if p[i].kind == token.TokenKind.Use {
+                let first = i + 1;
+                i = first;
+                while i < limit && p[i].kind != token.TokenKind.Semi && !starts_item(p, i) { i = p[i].next; }
+                if i == first || p[i].kind != token.TokenKind.Semi { return problem(p[start].span, "invalid import"); }
+                i += 1;
+            } else {
+                match self.header(i, limit) {
+                    Option.None => { return problem(p[start].span, "invalid or unsupported declaration"); }
+                    Option.Some(ref h) => {
+                        let kind = p[h.keyword].kind;
+                        let mut name = common.make_string(scope);
+                        if name.len() > 0 { name.push('.'); }
+                        name.push_str(h.name.as_str());
+                        let is_impl = kind == token.TokenKind.Impl;
+                        if !is_impl && (self.target.len() == 0 || self.target == h.name.as_str() || self.target == name.as_str()) {
+                            self.emit(out, h, start, name.as_str(), docs.as_str(), impl_sig);
+                        }
+                        let term = h.terminator;
+                        i = p[term].next;
+                        if p[term].kind == token.TokenKind.LBrace && (is_impl || kind == token.TokenKind.Trait
+                            || kind == token.TokenKind.Mod || kind == token.TokenKind.Effect) {
+                            let owner = if is_impl { self.text(start, term) } else { String.new() };
+                            if !self.walk(out, term + 1, i - 1, name.as_str(), owner.as_str(), depth + 1) { return false; }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn query(path: &str, source: &str, target: &str) -> i32 {
+    let mut parts: Vec<Part> = Vec.new();
+    if !tokenize(source, &mut parts) { return 2; }
+    let q = Query { source, parts, target };
+    let mut json = common.make_string("{\"path\":");
+    input.quote(&mut json, path);
+    json.push_str(",\"module\":");
+    let mut i: usize = 0;
+    while q.parts[i].kind == token.TokenKind.DocComment { i += 1; }
+    if q.parts[i].kind == token.TokenKind.Module {
+        i += 1;
+        let start = i;
+        while q.parts[i].kind.can_be_ident() {
+            i += 1;
+            if q.parts[i].kind != token.TokenKind.Dot { break; }
+            i += 1;
+        }
+        if i == start || q.parts[i - 1].kind == token.TokenKind.Dot || q.parts[i].kind != token.TokenKind.Semi {
+            problem(q.parts[i].span, "invalid module path");
+            return 2;
+        }
+        input.quote(&mut json, q.text(start, i).as_str());
+        i += 1;
+    } else {
+        i = 0; // Leading docs belong to the first declaration, not a module.
+        json.push_str("null");
+    }
+    let mut items = String.new();
+    if !q.walk(&mut items, i, q.parts.len() - 1, "", "", 0) { return 2; }
+    json.push_str(",\"items\":[");
+    json.push_str(items.as_str());
+    json.push_str("]}");
+    println_str(json.as_str());
+    if target.len() > 0 && items.len() == 0 { 1 } else { 0 }
+}
+
+fn main() -> i32 {
+    let argc = args_count();
+    if argc < 2 || argc > 3 || (argc == 3 && str_len(args_get(2)) == 0) {
+        eprintln_str("usage: context relative/file.blood [name|scope.name]");
+        return 2;
+    }
+    let path: &str = args_get(1);
+    let target: &str = if argc == 3 { args_get(2) } else { "" };
+    match input.load(path) {
+        Option.Some(ref source) => query(path, source.as_str(), target),
+        Option.None => {
+            eprintln_str("context: expected a readable local UTF-8 .blood file (no links, hidden paths or files over 1 MiB)");
+            2
+        }
+    }
+}
