@@ -1,0 +1,23 @@
+// Round-trip floating point bits on both sides of the return wrapper.
+// EXPECT: 1
+
+effect Tick { op tick() -> (); }
+
+deep handler PlusOne for Tick {
+    return(x) { x + 1.0 }
+    op tick() { resume(()) }
+}
+
+deep handler Half for Tick {
+    return(x) { x * 0.5f32 }
+    op tick() { resume(()) }
+}
+
+fn main() -> i32 {
+    let a: f64 = with PlusOne {} handle { perform Tick.tick(); 2.5f64 };
+    let b: f32 = with Half {} handle { perform Tick.tick(); 2.5f32 };
+    if a != 3.5f64 { return 1; }
+    if b != 1.25f32 { return 2; }
+    println_int(1);
+    0
+}

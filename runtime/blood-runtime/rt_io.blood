@@ -6,20 +6,23 @@ mod print;
 mod rt_panic;
 mod rt_string;
 
+// Only for private buffers from alloc.rt_blood_alloc_simple (heap-only
+// calloc), never the region-aware blood_alloc_simple or an escaping string.
+// A tracked free would probe the unsynchronized generation table on workers.
+fn free_scratch(addr: i64) {
+    libc.sys_free(alloc.addr_to_ptr(addr));
+}
+
 // { ptr, i64 } @file_read_to_string(&str path) -> &str contents
 // Takes &str (fat pointer by value), returns FatStr (can't construct &str in Blood source)
 #[export_name = "file_read_to_string"]
 pub fn rt_file_read_to_string(path: &str) -> rt_string.FatStr {
     // Null-terminate the path for C
-    let path_len: i64 = str_len(path);
-    let path_ptr: *mut u8 = @unsafe { path as *mut u8 };
-    let path_addr: i64 = alloc.ptr_to_addr(path_ptr);
-    let cpath_addr: i64 = alloc.rt_blood_alloc_simple(path_len + 1);
-    alloc.rt_blood_memcpy(cpath_addr, path_addr, path_len);
-    @unsafe { ptr_write_u8((cpath_addr + path_len) as u64, 0); }
+    let cpath_addr = checked_file_path(path, false);
+    if cpath_addr == 0 { return rt_string.FatStr { data: alloc.addr_to_ptr(0), len: 0 }; }
 
     let fd: i32 = libc.sys_open(alloc.addr_to_cptr(cpath_addr), libc.O_RDONLY(), 0);
-    alloc.rt_blood_free_simple(cpath_addr);
+    free_scratch(cpath_addr);
     if fd < 0 {
         return rt_string.FatStr { data: alloc.addr_to_ptr(0), len: 0 };
     }
@@ -49,21 +52,16 @@ pub fn rt_file_read_to_string(path: &str) -> rt_string.FatStr {
 // bool @file_write_string(&str path, &str content) -> bool
 #[export_name = "file_write_string"]
 pub fn rt_file_write_string(path: &str, content: &str) -> i32 {
-    let path_len: i64 = str_len(path);
-    let path_ptr: *mut u8 = @unsafe { path as *mut u8 };
-    let path_addr: i64 = alloc.ptr_to_addr(path_ptr);
-    let cpath_addr: i64 = alloc.rt_blood_alloc_simple(path_len + 1);
-    alloc.rt_blood_memcpy(cpath_addr, path_addr, path_len);
-    @unsafe { ptr_write_u8((cpath_addr + path_len) as u64, 0); }
+    let cpath_addr = checked_file_path(path, false);
+    if cpath_addr == 0 { return 0; }
 
     let flags: i32 = libc.O_WRONLY() + libc.O_CREAT() + libc.O_TRUNC();
     let fd: i32 = libc.sys_open(alloc.addr_to_cptr(cpath_addr), flags, 420); // 0644
-    alloc.rt_blood_free_simple(cpath_addr);
+    free_scratch(cpath_addr);
     if fd < 0 { return 0; }
 
     let content_len: i64 = str_len(content);
-    let content_ptr: *mut u8 = @unsafe { content as *mut u8 };
-    let content_addr: i64 = alloc.ptr_to_addr(content_ptr);
+    let content_addr: i64 = @unsafe { content as *const u8 as usize as i64 };
     let mut written: i64 = 0;
     while written < content_len {
         let n: i64 = libc.sys_write(fd, alloc.addr_to_cptr(content_addr + written), (content_len - written) as u64);
@@ -77,21 +75,16 @@ pub fn rt_file_write_string(path: &str, content: &str) -> i32 {
 // bool @file_append_string(&str path, &str content) -> bool
 #[export_name = "file_append_string"]
 pub fn rt_file_append_string(path: &str, content: &str) -> i32 {
-    let path_len: i64 = str_len(path);
-    let path_ptr: *mut u8 = @unsafe { path as *mut u8 };
-    let path_addr: i64 = alloc.ptr_to_addr(path_ptr);
-    let cpath_addr: i64 = alloc.rt_blood_alloc_simple(path_len + 1);
-    alloc.rt_blood_memcpy(cpath_addr, path_addr, path_len);
-    @unsafe { ptr_write_u8((cpath_addr + path_len) as u64, 0); }
+    let cpath_addr = checked_file_path(path, false);
+    if cpath_addr == 0 { return 0; }
 
     let flags: i32 = libc.O_WRONLY() + libc.O_CREAT() + libc.O_APPEND();
     let fd: i32 = libc.sys_open(alloc.addr_to_cptr(cpath_addr), flags, 420);
-    alloc.rt_blood_free_simple(cpath_addr);
+    free_scratch(cpath_addr);
     if fd < 0 { return 0; }
 
     let content_len: i64 = str_len(content);
-    let content_ptr: *mut u8 = @unsafe { content as *mut u8 };
-    let content_addr: i64 = alloc.ptr_to_addr(content_ptr);
+    let content_addr: i64 = @unsafe { content as *const u8 as usize as i64 };
     let mut written: i64 = 0;
     while written < content_len {
         let n: i64 = libc.sys_write(fd, alloc.addr_to_cptr(content_addr + written), (content_len - written) as u64);
@@ -105,18 +98,14 @@ pub fn rt_file_append_string(path: &str, content: &str) -> i32 {
 // bool @file_exists(&str path) -> bool (uses stat)
 #[export_name = "file_exists"]
 pub fn rt_file_exists(path: &str) -> i32 {
-    let path_len: i64 = str_len(path);
-    let path_ptr: *mut u8 = @unsafe { path as *mut u8 };
-    let path_addr: i64 = alloc.ptr_to_addr(path_ptr);
-    let cpath_addr: i64 = alloc.rt_blood_alloc_simple(path_len + 1);
-    alloc.rt_blood_memcpy(cpath_addr, path_addr, path_len);
-    @unsafe { ptr_write_u8((cpath_addr + path_len) as u64, 0); }
+    let cpath_addr = checked_file_path(path, false);
+    if cpath_addr == 0 { return 0; }
 
     // stat buf needs ~144 bytes on Linux x86-64
     let statbuf_addr: i64 = alloc.rt_blood_alloc_simple(256);
     let ret: i32 = libc.sys_stat(alloc.addr_to_cptr(cpath_addr), alloc.addr_to_ptr(statbuf_addr));
-    alloc.rt_blood_free_simple(statbuf_addr);
-    alloc.rt_blood_free_simple(cpath_addr);
+    free_scratch(statbuf_addr);
+    free_scratch(cpath_addr);
     if ret == 0 { 1 } else { 0 }
 }
 
@@ -125,8 +114,7 @@ pub fn rt_file_exists(path: &str) -> i32 {
 pub fn rt_system(cmd: &str) -> i32 {
     // Use fork + exec /bin/sh -c "cmd"
     let cmd_len: i64 = str_len(cmd);
-    let cmd_ptr: *mut u8 = @unsafe { cmd as *mut u8 };
-    let cmd_addr: i64 = alloc.ptr_to_addr(cmd_ptr);
+    let cmd_addr: i64 = @unsafe { cmd as *const u8 as usize as i64 };
     let ccmd_addr: i64 = alloc.rt_blood_alloc_simple(cmd_len + 1);
     alloc.rt_blood_memcpy(ccmd_addr, cmd_addr, cmd_len);
     @unsafe { ptr_write_u8((ccmd_addr + cmd_len) as u64, 0); }
@@ -163,26 +151,135 @@ pub fn rt_system(cmd: &str) -> i32 {
         libc.sys_abort(); // exec failed
         0
     } else if pid < 0 {
-        alloc.rt_blood_free_simple(ccmd_addr);
+        free_scratch(ccmd_addr);
         -1
     } else {
-        let mut status: i32 = 0;
-        libc.sys_waitpid(pid, &mut status as *mut i32, 0);
-        alloc.rt_blood_free_simple(ccmd_addr);
+        let ref mut status = @stack 0i32;
+        libc.sys_waitpid(pid, status as *mut i32, 0);
+        free_scratch(ccmd_addr);
         // Extract exit code: WEXITSTATUS = (status >> 8) & 0xFF
-        (status / 256) % 256
+        (*status / 256) % 256
     }
 }
+
+#[export_name = "file_delete"]
+pub fn rt_file_delete(path: &str) -> bool {
+    let cpath = checked_file_path(path, false);
+    if cpath == 0 { return false; }
+    let rc = libc.sys_unlink(alloc.addr_to_cptr(cpath));
+    free_scratch(cpath);
+    rc == 0
+}
+
+fn valid_descriptor(fd: i64) -> bool { fd >= 0 && fd <= 0x7FFFFFFF }
 
 // Low-level file I/O builtins (fd-based)
 // i64 @file_read(i64 fd, u64 buf, u64 count) -> i64
 #[export_name = "file_read"]
 pub fn rt_file_read(fd: i64, buf: u64, count: u64) -> i64 {
+    if !valid_descriptor(fd) { return -1; }
     libc.sys_read(fd as i32, alloc.addr_to_ptr(buf as i64), count)
 }
 
 // i64 @file_write(i64 fd, u64 buf, u64 count) -> i64
 #[export_name = "file_write"]
 pub fn rt_file_write(fd: i64, buf: u64, count: u64) -> i64 {
+    if !valid_descriptor(fd) { return -1; }
     libc.sys_write(fd as i32, alloc.addr_to_cptr(buf as i64), count)
+}
+
+// Paths can come from raw file or argv bytes. Like the bootstrap runtime,
+// reject invalid UTF-8 and interior NULs. Descriptor APIs also reject whole
+// `..` components. Keep relative ../ paths for legacy compiler I/O. The kernel
+// resolves symlinks during open/stat. Release the C path with free_scratch.
+fn checked_file_path(path: &str, restrict_parent: bool) -> i64 {
+    let len = str_len(path);
+    if len == 0 || len >= 4096 { return 0; } // Linux PATH_MAX includes the NUL
+    // SAFETY: borrow the data pointer only for the duration of this call.
+    let src = @unsafe { path as *const u8 as usize as i64 };
+    if src == 0 { return 0; }
+
+    // Constrain the first continuation byte to exclude overlong encodings,
+    // surrogate code points and values above U+10FFFF.
+    let mut remaining: i32 = 0;
+    let mut low: u8 = 0x80;
+    let mut high: u8 = 0xBF;
+    for i in 0i64..len {
+        // SAFETY: i is within the byte length of the borrowed path.
+        let b = @unsafe { ptr_read_u8((src + i) as u64) };
+        if remaining > 0 {
+            if b < low || b > high { return 0; }
+            remaining -= 1;
+            low = 0x80;
+            high = 0xBF;
+        } else if b == 0 {
+            return 0;
+        } else if b >= 0x80 {
+            if b < 0xC2 || b > 0xF4 { return 0; }
+            remaining = if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else { 3 };
+            if b == 0xE0 { low = 0xA0; }
+            if b == 0xED { high = 0x9F; }
+            if b == 0xF0 { low = 0x90; }
+            if b == 0xF4 { high = 0x8F; }
+        }
+    }
+    if remaining != 0 { return 0; }
+    if restrict_parent && (path == ".." || rt_string.rt_str_starts_with(path, "../")
+        || rt_string.rt_str_ends_with(path, "/..") || rt_string.rt_str_contains(path, "/../")) {
+        return 0;
+    }
+
+    // SAFETY: copy exactly the path bytes, leaving room for the terminator.
+    let buf = alloc.rt_blood_alloc_simple(len + 1);
+    alloc.rt_blood_memcpy(buf, src, len);
+    @unsafe { ptr_write_u8((buf + len) as u64, 0); }
+    buf
+}
+
+#[export_name = "file_open"]
+pub fn rt_file_open(path: &str, mode: &str) -> i64 {
+    // SAFETY: check for the bootstrap ABI's null mode without dereferencing it.
+    let mode_ptr = @unsafe { mode as *const u8 as usize };
+    // These are not fopen modes: rw+ creates but never truncates.
+    let flags: i32 = if mode_ptr == 0 || str_len(mode) == 0 || mode == "r" {
+        libc.O_RDONLY()
+    } else if mode == "w" {
+        libc.O_WRONLY() | libc.O_CREAT() | libc.O_TRUNC()
+    } else if mode == "a" {
+        libc.O_WRONLY() | libc.O_CREAT() | libc.O_APPEND()
+    } else if mode == "rw" {
+        libc.O_RDWR()
+    } else if mode == "rw+" {
+        libc.O_RDWR() | libc.O_CREAT()
+    } else {
+        return -1;
+    };
+
+    let cpath = checked_file_path(path, true);
+    if cpath == 0 { return -1; }
+    let o_cloexec: i32 = 0x80000; // Linux: don't inherit this descriptor across exec
+    let fd = libc.sys_open(alloc.addr_to_cptr(cpath), flags | o_cloexec, 0o666);
+    free_scratch(cpath);
+    fd as i64 // The caller owns the descriptor until file_close.
+}
+
+#[export_name = "file_close"]
+pub fn rt_file_close(fd: i64) -> i32 {
+    // Never truncate an out-of-range handle to an unrelated live descriptor.
+    if !valid_descriptor(fd) { return -1; }
+    libc.sys_close(fd as i32)
+}
+
+#[export_name = "file_size"]
+pub fn rt_file_size(path: &str) -> i64 {
+    let cpath = checked_file_path(path, true);
+    if cpath == 0 { return -1; }
+    // Linux x86-64 struct stat: 144 bytes, with i64 st_size at byte 48.
+    let statbuf = alloc.rt_blood_alloc_simple(144);
+    let rc = libc.sys_stat(alloc.addr_to_cptr(cpath), alloc.addr_to_ptr(statbuf));
+    free_scratch(cpath);
+    // SAFETY: stat initialized the aligned buffer only on success.
+    let size: i64 = if rc == 0 { @unsafe { ptr_read_i64((statbuf + 48) as u64) } } else { -1 };
+    free_scratch(statbuf);
+    size
 }

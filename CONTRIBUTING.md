@@ -212,7 +212,25 @@ cd src/selfhost
 ./build_selfhost.sh test golden              # All tests through first_gen
 ./build_selfhost.sh test golden second_gen   # All tests through second_gen
 ./build_selfhost.sh test golden -q           # Quiet (failures only)
+GOLDEN_JOBS=4 ./build_selfhost.sh test golden  # Use at most 4 test workers
+./build_selfhost.sh test golden --force     # Ignore saved results
 ```
+
+`GOLDEN_JOBS` caps the default `nproc` count. Use a positive decimal integer
+without leading zeros; unset or empty keeps the default. This controls test
+processes, not compiler-internal parallelism. On a memory-limited host, also
+set `BLOOD_EXTRA_COMPILER_FLAGS=--no-parallel` for compiler bootstraps.
+
+A cached pass saves a compiler invocation, not a new proof. The runner checks
+the source, driver, compiler, runtime, LLVM binaries and standard library. Tests
+with potential imports also depend on the full golden source tree. The cache
+assumes trusted local files and stable inputs during a run. Use `--force` for
+changes outside those inputs or independent verification. A negative test
+requires compiler exit 1, a diagnostic and all `// EXPECT:` fragments on stderr.
+A timeout, crash or a different message no longer counts as a successful rejection.
+A full `gate` runs fresh goldens and stops before seed promotion on failure.
+
+Run `../../tests/driver/golden-runner.sh` to check the driver in isolation.
 
 ### Adding Tests
 

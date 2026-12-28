@@ -1,0 +1,22 @@
+// COMPILE_FAIL: wide result from a general handler return clause (issue #6)
+// EXPECT: not yet implemented: the result of this handler's `return` clause is 24 bytes
+// Even when the result is discarded, the clause returns through one i64.
+effect Read {
+    op read() -> i32;
+}
+
+deep handler Message for Read {
+    let text: String
+
+    return(x) {
+        println_int(x);
+        text
+    }
+
+    op read() { resume(7) }
+}
+
+fn main() -> i32 {
+    with Message { text: String.from("wide") } handle { perform Read.read() };
+    0
+}

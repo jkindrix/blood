@@ -33,7 +33,6 @@ mod type_intern;
 mod mir_init;
 mod mir_types;
 mod mir_stmt;
-mod mir_term;
 mod macro_expand;
 
 // ============================================================
@@ -293,7 +292,7 @@ impl Compiler {
             let body_id = body_entry.body_id;
 
             // Find the Item for this body to get name and return type
-            let fn_info = find_fn_for_body(&lower_result.items, body_id);
+            let fn_info = find_fn_for_lowering(&lower_result.items, body_id, hir_body.expr.ty);
 
             // Get return type from function signature, or default to unit
             let return_ty = match &fn_info {
@@ -582,10 +581,7 @@ impl Compiler {
         let has_main = has_main_function(&lower_result);
         if !has_main {
             let mut errors: Vec<error.CompileError> = Vec.new();
-            errors.push(error.CompileError.new(
-                error.CompilePhase.TypeCheck,
-                common.make_string("E0221: main function not found"),
-            ));
+            errors.push(missing_main_error());
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -594,15 +590,18 @@ impl Compiler {
         }
 
         // Post-typeck MIR validation: init check + dangling ref rejection (BC-01)
-        // Only check main-file bodies (external module bodies may have incomplete scope)
+        // Imported functions returning references need the same BC-01 check.
+        // Definite init and linearity still use the existing root-file policy.
         let mut safety_errors: Vec<error.CompileError> = Vec.new();
-        for bi in 0usize..lower_result.main_body_count {
+        for bi in 0usize..lower_result.bodies.len() {
             let body_entry = &lower_result.bodies[bi];
-            let fn_info = find_fn_for_body(&lower_result.items, body_entry.body_id);
+            let fn_info = find_fn_for_lowering(&lower_result.items, body_entry.body_id, body_entry.body.expr.ty);
             let return_ty = match &fn_info {
                 &Option.Some(ref info) => type_intern.TyId.new(info.return_ty.index),
                 &Option.None => type_intern.CommonTypes.unit(),
             };
+            let is_root = bi < lower_result.main_body_count;
+            if !is_root && !type_intern.is_ref_id(return_ty) { continue; }
             let span = match &fn_info {
                 &Option.Some(ref info) => info.span,
                 &Option.None => common.Span.new(0, 0, 1, 1),
@@ -625,7 +624,7 @@ impl Compiler {
             );
 
             // Definite initialization + linearity check
-            if mir_result.errors.len() == 0 {
+            if is_root && mir_result.errors.len() == 0 {
                 let init_result = mir_init.analyze_init(&mir_result.body);
                 for ii in 0usize..init_result.errors.len() {
                     safety_errors.push(error.CompileError.new(
@@ -642,39 +641,7 @@ impl Compiler {
                 }
             }
 
-            // BC-01: Reject returning reference to stack-local variable
-            let param_end: u32 = 1 + mir_result.body.param_count;
-            for dbb in 0usize..mir_result.body.basic_blocks.len() {
-                let dblk = &mir_result.body.basic_blocks[dbb];
-                let has_ret = match &dblk.terminator {
-                    &Option.Some(ref t) => {
-                        match &t.kind { &mir_term.TerminatorKind.Return => true, _ => false, }
-                    }
-                    &Option.None => false,
-                };
-                if has_ret {
-                    for dsi in 0usize..dblk.statements.len() {
-                        match &dblk.statements[dsi].kind {
-                            &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
-                                if place.local.index == 0 {
-                                    match rvalue {
-                                        &mir_types.Rvalue.Ref { ref place: rp, mutable: _ } => {
-                                            if rp.local.index >= param_end && rp.projection.len() == 0 {
-                                                safety_errors.push(error.CompileError.new(
-                                                    error.CompilePhase.TypeCheck,
-                                                    common.make_string("cannot return reference to local variable"),
-                                                ));
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            collect_return_errors(&mir_result.body, &lower_result.module_names, body_entry.module_index, &mut safety_errors);
         }
 
         if safety_errors.len() > 0 {
@@ -780,10 +747,7 @@ impl Compiler {
         let has_main = has_main_function(&lower_result);
         if !has_main {
             let mut errors: Vec<error.CompileError> = Vec.new();
-            errors.push(error.CompileError.new(
-                error.CompilePhase.TypeCheck,
-                common.make_string("E0221: main function not found"),
-            ));
+            errors.push(missing_main_error());
             return CheckResult {
                 success: false,
                 errors: errors,
@@ -833,21 +797,26 @@ pub struct CheckResult {
 // Error Conversion Functions
 // ============================================================
 
+/// Root and imported files use the same parser codes and notes.
+fn convert_parse_error(code: &parser_base.ErrorCode, message: &String, span: common.Span, notes: &Vec<String>) -> error.CompileError {
+    let mut ce = error.CompileError.with_code(
+        error.CompilePhase.Parse,
+        message.clone(),
+        span,
+        common.make_string(parser_error_code(code)),
+    );
+    for i in 0usize..notes.len() {
+        ce.notes.push(notes[i].clone());
+    }
+    ce
+}
+
 /// Converts parser diagnostics to compile errors.
 pub fn convert_parse_errors(diagnostics: &Vec<parser_base.Diagnostic>) -> Vec<error.CompileError> {
     let mut errors = Vec.new();
     for i in 0usize..diagnostics.len() {
         let diag = &diagnostics[i];
-        let mut ce = error.CompileError.with_code(
-            error.CompilePhase.Parse,
-            diag.message.clone(),
-            diag.span,
-            common.make_string(parser_error_code(&diag.code)),
-        );
-        for ni in 0usize..diag.notes.len() {
-            ce.notes.push(diag.notes[ni].clone());
-        }
-        errors.push(ce);
+        errors.push(convert_parse_error(&diag.code, &diag.message, diag.span, &diag.notes));
     }
     errors
 }
@@ -887,19 +856,121 @@ fn attach_source_file(ce: &mut error.CompileError, module_names: &Vec<String>, m
     }
 }
 
+/// BC-01: walk the reaching definition of the returned value backwards.
+/// Following each plain copy/move strictly decreases the statement position;
+/// no alias-depth limit, no lookup through an overwritten earlier assignment.
+/// Projections, calls and predecessor blocks need a separate dataflow analysis.
+fn returned_borrow(block: &mir_body.BasicBlockData, at: usize, param_end: u32) -> Option<common.Span> {
+    let mut target: u32 = 0;
+    let mut i = at + 1;
+    while i > 0 {
+        i -= 1;
+        let stmt = &block.statements[i];
+        match &stmt.kind {
+            &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
+                if place.local.index != target || !place.is_local() || place.is_static() {
+                    continue;
+                }
+                match rvalue {
+                    &mir_types.Rvalue.Ref { ref place: src, mutable: _ } => {
+                        if src.is_static() { return Option.None; }
+                        if src.is_local() {
+                            if src.local.index >= param_end { return Option.Some(stmt.span); }
+                            return Option.None;
+                        }
+                        // Follow a borrowed base back through ordinary local
+                        // copies, including a reference to a stack array.
+                        match &src.projection[0] {
+                            &mir_types.PlaceElem.Deref => {
+                                target = src.local.index;
+                                if target < param_end { return Option.None; }
+                            }
+                            _ => return Option.None,
+                        }
+                    }
+                    &mir_types.Rvalue.Use(ref operand) => {
+                        match operand {
+                            &mir_types.Operand.Copy(ref src) => {
+                                if !src.is_local() || src.is_static() { return Option.None; }
+                                target = src.local.index;
+                            }
+                            &mir_types.Operand.Move(ref src) => {
+                                if !src.is_local() || src.is_static() { return Option.None; }
+                                target = src.local.index;
+                            }
+                            &mir_types.Operand.Constant(_) => return Option.None,
+                        }
+                        if target < param_end { return Option.None; }
+                    }
+                    // This check tracks borrowed storage, not computed values.
+                    _ => return Option.None,
+                }
+            }
+            // Other statements do not assign the tracked place.
+            _ => {}
+        }
+    }
+    Option.None
+}
+
+/// A branch may write the return place then jump to a common return block.
+/// Check each such assignment at its origin, not just the block terminator.
+/// Same-block copies are traced to the borrow, never to an arbitrary earlier
+/// assignment. This does not claim a general interprocedural lifetime proof.
+pub fn collect_return_errors(
+    body: &mir_body.MirBody, names: &Vec<String>, module_index: u32,
+    errors: &mut Vec<error.CompileError>,
+) {
+    for bi in 0usize..body.basic_blocks.len() {
+        let block = &body.basic_blocks[bi];
+        for si in 0usize..block.statements.len() {
+            let returns = match &block.statements[si].kind {
+                &mir_stmt.StatementKind.Assign { ref place, rvalue: _ } => {
+                    place.is_return_place() && !place.is_static()
+                }
+                _ => false,
+            };
+            if returns {
+                match returned_borrow(block, si, 1 + body.param_count) {
+                    Option.Some(span) => {
+                        let mut diag = error.CompileError.with_code(
+                            error.CompilePhase.TypeCheck,
+                            common.make_string("cannot return reference to local variable"),
+                            span, common.make_string("E0503"),
+                        );
+                        attach_source_file(&mut diag, names, module_index);
+                        diag.notes.push(common.make_string("return the value or borrow storage owned by the caller"));
+                        errors.push(diag);
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+}
+
 /// Converts HIR diagnostics to compile errors.
 pub fn convert_hir_diagnostics(diagnostics: &Vec<hir.Diagnostic>, module_names: &Vec<String>) -> Vec<error.CompileError> {
     let mut errors = Vec.new();
     for i in 0usize..diagnostics.len() {
         let diag = &diagnostics[i];
-        let mut ce = error.CompileError.with_code(
-            error.CompilePhase.Lower,
-            diag.message.clone(),
-            diag.span,
-            common.make_string(hir_diagnostic_code(&diag.code)),
-        );
-        attach_source_file(&mut ce, module_names, diag.module_index);
-        errors.push(ce);
+        match &diag.origin {
+            &hir.DiagnosticOrigin.Lower(ref code) => {
+                let mut ce = error.CompileError.with_code(
+                    error.CompilePhase.Lower,
+                    diag.message.clone(),
+                    diag.span,
+                    common.make_string(hir_diagnostic_code(code)),
+                );
+                attach_source_file(&mut ce, module_names, diag.module_index);
+                errors.push(ce);
+            }
+            &hir.DiagnosticOrigin.Parse(ref code, ref path, ref notes) => {
+                let mut ce = convert_parse_error(code, &diag.message, diag.span, notes);
+                ce.file = Option.Some(path.clone());
+                errors.push(ce);
+            }
+        }
     }
     errors
 }
@@ -1260,10 +1331,20 @@ pub struct FnInfo {
     pub span: common.Span,
 }
 
-/// Finds the function Item that corresponds to a given BodyId.
+/// Name registration only needs the symbol and DefId, not an inferred result.
 pub fn find_fn_for_body(
     items: &Vec<hir_lower_ctx.ItemEntry>,
     target_body_id: hir_def.BodyId,
+) -> Option<FnInfo> {
+    find_fn_for_lowering(items, target_body_id, type_intern.CommonTypes.unit())
+}
+
+/// Handler return clauses have no declared signature. MIR resolves their
+/// expression type through the same substitutions as the body parameters.
+pub fn find_fn_for_lowering(
+    items: &Vec<hir_lower_ctx.ItemEntry>,
+    target_body_id: hir_def.BodyId,
+    body_ty: type_intern.TyId,
 ) -> Option<FnInfo> {
     for i in 0usize..items.len() {
         let entry = &items[i];
@@ -1400,7 +1481,7 @@ pub fn find_fn_for_body(
                                 def_id: ret_clause.def_id,
                                 name: ret_clause.param_name.symbol,
                                 name_span: ret_clause.param_name.span,
-                                return_ty: type_intern.CommonTypes.unit(),
+                                return_ty: body_ty,
                                 span: ret_clause.param_name.span,
                             });
                         }
@@ -1506,6 +1587,13 @@ pub fn resolve_fn_name(source: &str, info: &FnInfo) -> String {
 // ============================================================
 // Helper Functions
 // ============================================================
+
+/// Missing declarations have a diagnostic code but no source span.
+fn missing_main_error() -> error.CompileError {
+    let mut diag = error.CompileError.new(error.CompilePhase.TypeCheck, common.make_string("main function not found"));
+    diag.code = Option.Some(common.make_string("E0221"));
+    diag
+}
 
 /// Checks if the lowered program contains a main function.
 fn has_main_function(lower_result: &hir_lower_ctx.LowerResult) -> bool {

@@ -305,23 +305,26 @@ fn lower_expr_inner(
             // Lower body statements
             for i in 0usize..stmts.len() {
                 lower_stmt(ctx, &stmts[i]);
+                if ctx.is_terminated() { break; }
             }
 
-            // Lower body expression (if present)
-            match region_expr {
-                &Option.Some(ref e) => {
-                    lower_expr(ctx, e.as_ref(), dest);
-                }
-                &Option.None => {
-                    match dest.as_place() {
-                        Option.Some(place) => {
-                            ctx.emit_assign(
-                                place,
-                                mir_types.Rvalue.Use(mir_types.Operand.Constant(mir_types.Constant.unit())),
-                                expr.span,
-                            );
+            // Do not overwrite a return, but still emit RegionExit below.
+            if !ctx.is_terminated() {
+                match region_expr {
+                    &Option.Some(ref e) => {
+                        lower_expr(ctx, e.as_ref(), dest);
+                    }
+                    &Option.None => {
+                        match dest.as_place() {
+                            Option.Some(place) => {
+                                ctx.emit_assign(
+                                    place,
+                                    mir_types.Rvalue.Use(mir_types.Operand.Constant(mir_types.Constant.unit())),
+                                    expr.span,
+                                );
+                            }
+                            Option.None => {}
                         }
-                        Option.None => {}
                     }
                 }
             }
@@ -688,10 +691,27 @@ fn lower_short_circuit_binary(
     // Evaluate right block
     ctx.set_current_block(eval_right_block);
     lower_expr(ctx, right, mir_lower_ctx.Destination.Place(result_place.clone()));
-    ctx.terminate_goto(join_block, span);
+    if !ctx.is_terminated() { ctx.terminate_goto(join_block, span); }
 
     // Continue from join block
     ctx.set_current_block(join_block);
+}
+
+/// A borrowed index may point into a caller's array or collection field.
+/// Do not reinterpret an indexed string byte as a full char. Indexing an
+/// owned local retains value lowering and the temporary-lifetime check.
+fn borrowed_index_base(ctx: &mut mir_lower_ctx.MirLowerCtx, base: &hir_expr.Expr) -> bool {
+    let ty = ctx.resolve_type_to_id(base.ty);
+    match type_intern.get_ref_inner(ty) {
+        Option.Some(inner) => inner.index != type_intern.CommonTypes.str_ty().index,
+        Option.None => {
+            match &base.kind {
+                &hir_expr.ExprKind.Field { ref base: parent, field: _ } => borrowed_index_base(ctx, parent.as_ref()),
+                &hir_expr.ExprKind.Index { ref base: parent, idx: _ } => borrowed_index_base(ctx, parent.as_ref()),
+                _ => false,
+            }
+        }
+    }
 }
 
 fn lower_unary_expr(
@@ -778,63 +798,49 @@ fn lower_unary_expr(
             }
         }
         common.UnaryOp.Ref => {
-            // For place expressions (field access, locals, index), build the Place
-            // directly and take a reference INTO the original storage. This avoids
-            // the dangling-pointer bug where copying to a temp and taking &temp
-            // returns a pointer to a stack local that goes out of scope on return.
-            // Same pattern as RefMut below.
-            match &operand.kind {
-                &hir_expr.ExprKind.Field { ref base, ref field } => {
-                    let src_place = expr_to_place(ctx, operand, span);
-                    match dest.as_place() {
-                        Option.Some(place) => {
-                            ctx.emit_assign(
-                                place,
-                                mir_types.Rvalue.Ref {
-                                    place: src_place,
-                                    mutable: false,
-                                },
-                                span,
-                            );
-                        }
-                        Option.None => {}
+            // Borrow an addressable place, not a copy of the value it holds.
+            // Custom Deref still needs its method call. A non-place operand
+            // gets a temporary whose lifetime BC-01 can diagnose on return.
+            let place_operand = match &operand.kind {
+                &hir_expr.ExprKind.Field { base: _, field: _ } => true,
+                &hir_expr.ExprKind.Local(_) => true,
+                &hir_expr.ExprKind.Index { ref base, idx: _ } => {
+                    // Only an escaping return needs a borrowed place here.
+                    // Do not change ordinary Vec indexing to return live
+                    // aliases: interning can grow the vector during a lookup.
+                    match &dest {
+                        &mir_lower_ctx.Destination.Place(ref p) => p.is_return_place() && borrowed_index_base(ctx, base.as_ref()),
+                        &mir_lower_ctx.Destination.Ignore => false,
                     }
                 }
-                &hir_expr.ExprKind.Local(_) => {
-                    let src_place = expr_to_place(ctx, operand, span);
-                    match dest.as_place() {
-                        Option.Some(place) => {
-                            ctx.emit_assign(
-                                place,
-                                mir_types.Rvalue.Ref {
-                                    place: src_place,
-                                    mutable: false,
-                                },
-                                span,
-                            );
+                &hir_expr.ExprKind.Unary { operator: op, ref operand: inner } => {
+                    match op {
+                        common.UnaryOp.Deref => {
+                            if type_intern.is_ref_id(ctx.resolve_type_to_id(inner.as_ref().ty)) {
+                                // &*p carries p's provenance and complete representation,
+                                // including slice length. Do not rebuild it as a thin ref.
+                                lower_expr(ctx, inner.as_ref(), dest);
+                                return;
+                            }
+                            false
                         }
-                        Option.None => {}
+                        _ => false,
                     }
                 }
-                _ => {
-                    // Non-place expression: evaluate to temp, take reference to temp.
-                    let temp = ctx.new_temp(operand.ty, span);
-                    lower_expr(ctx, operand, mir_lower_ctx.destination_local(temp));
-
-                    match dest.as_place() {
-                        Option.Some(place) => {
-                            ctx.emit_assign(
-                                place,
-                                mir_types.Rvalue.Ref {
-                                    place: mir_types.Place.local(temp),
-                                    mutable: false,
-                                },
-                                span,
-                            );
-                        }
-                        Option.None => {}
-                    }
+                _ => false,
+            };
+            let src = if place_operand {
+                expr_to_place(ctx, operand, span)
+            } else {
+                let temp = ctx.new_temp(operand.ty, span);
+                lower_expr(ctx, operand, mir_lower_ctx.destination_local(temp));
+                mir_types.Place.local(temp)
+            };
+            match dest.as_place() {
+                Option.Some(place) => {
+                    ctx.emit_assign(place, mir_types.Rvalue.Ref { place: src, mutable: false }, span);
                 }
+                Option.None => {}
             }
         }
         common.UnaryOp.RefMut => {
@@ -1316,6 +1322,7 @@ fn lower_field_expr(
     // Evaluate base
     let base_temp = ctx.new_temp(base.ty, span);
     lower_expr(ctx, base, mir_lower_ctx.destination_local(base_temp));
+    if ctx.is_terminated() { return; }
 
     // Get field index — for named fields, look up from the type checker's
     // field resolution side table; fall back to HIR-stored index if present.
@@ -1407,6 +1414,7 @@ fn lower_tuple_expr(
         let elem = &elems[i];
         let temp = ctx.new_temp(elem.ty, span);
         lower_expr(ctx, elem, mir_lower_ctx.destination_local(temp));
+        if ctx.is_terminated() { return; }
         operands.push(mir_lower_util.operand_from_place_id(
             mir_types.Place.local(temp),
             elem.ty,
@@ -1846,6 +1854,9 @@ fn lower_block_expr(
     // Lower each statement
     for i in 0usize..block.stmts.len() {
         lower_stmt(ctx, &block.stmts[i]);
+        // An explicit return already assigned the return place. Do not
+        // append a synthetic unit value (or any dead tail) after a terminator.
+        if ctx.is_terminated() { return; }
     }
 
     // Lower trailing expression if present
@@ -3427,7 +3438,7 @@ fn expr_to_place(
                                         span,
                                         common.make_string("field resolution uses (body_def_id, name_span_start) as lookup key"),
                                     );
-                                    return mir_types.Place.local(0usize);
+                                    return mir_types.Place.return_place();
                                 }
                             }
                         }
@@ -3466,8 +3477,9 @@ fn expr_to_place(
                     ptr_place.project(mir_types.PlaceElem.Deref)
                 }
                 _ => {
-                    // Not a place expression
+                    // Evaluate the base, e.g. the inner &*p of &(&*p)[i].
                     let temp = ctx.new_temp(expr.ty, span);
+                    lower_expr(ctx, expr, mir_lower_ctx.destination_local(temp));
                     mir_types.Place.local(temp)
                 }
             }

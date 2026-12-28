@@ -15,7 +15,8 @@ mkdir -p "$BUILD_DIR"
 # Paths (configurable via environment)
 SEED_COMPILER="${SEED_COMPILER:-$REPO_ROOT/bootstrap/seed}"
 BLOOD_RUST="${BLOOD_RUST:-$REPO_ROOT/src/bootstrap/target/release/blood}"
-RUNTIME_A="${RUNTIME_A:-$REPO_ROOT/runtime/blood-runtime/build/debug/libblood_runtime_blood.a}"
+BUILT_RUNTIME="$REPO_ROOT/runtime/blood-runtime/build/debug/libblood_runtime_blood.a"
+RUNTIME_A="${RUNTIME_A:-$BUILT_RUNTIME}"
 RUNTIME_A_RUST="${RUNTIME_A_RUST:-$REPO_ROOT/src/bootstrap/target/release/libblood_runtime.a}"
 GOLDEN_TESTS="${GOLDEN_TESTS:-$REPO_ROOT/tests/golden}"
 BLOOD_TESTS="${BLOOD_TESTS:-$REPO_ROOT/tests/blood-test}"
@@ -65,7 +66,7 @@ log_metric() {
         typeck_ms=$(grep '^ *Type checking' "$LOG_FILE" | tail -1 | sed 's/.*Type checking *//; s/,//g; s/ms.*//' || true)
         codegen_ms=$(grep '^ *Codegen ' "$LOG_FILE" | tail -1 | sed 's/.*Codegen *//; s/,//g; s/ms.*//' || true)
         # Match both old ("llc-18 (per-module)") and new ("llc (per-module)") compiler output formats.
-        llc_ms=$(grep -E 'llc(-[0-9]+)? \(per-module\)' "$LOG_FILE" | tail -1 | sed -E 's/.*llc(-[0-9]+)? \(per-module\) *//; s/,//g; s/ms.*//' || true)
+        llc_ms=$(grep -E '^ *llc(-[0-9]+)?( \(per-module\))? +[0-9]' "$LOG_FILE" | tail -1 | sed -E 's/.*llc(-[0-9]+)?( \(per-module\))? *//; s/,//g; s/ms.*//' || true)
         split_ms=$(grep 'Module split:' "$LOG_FILE" | tail -1 | sed 's/.*in //; s/ms.*//' || true)
         par_workers=$(grep 'parallel codegen:' "$LOG_FILE" | tail -1 | sed 's/.*parallel codegen: //; s/ workers.*//' || true)
         par_wall_ms=$(grep 'parallel codegen done:' "$LOG_FILE" | tail -1 | sed 's/.*done: //; s/ms.*//' || true)
@@ -153,7 +154,7 @@ check_sub_phase_regression() {
     typeck_ms=$(grep '^ *Type checking' "$log_file" | tail -1 | sed 's/.*Type checking *//; s/,//g; s/ms.*//')
     codegen_ms=$(grep '^ *Codegen ' "$log_file" | tail -1 | sed 's/.*Codegen *//; s/,//g; s/ms.*//')
     # Match both old ("llc-18 (per-module)") and new ("llc (per-module)") compiler output formats.
-    llc_ms=$(grep -E 'llc(-[0-9]+)? \(per-module\)' "$log_file" | tail -1 | sed -E 's/.*llc(-[0-9]+)? \(per-module\) *//; s/,//g; s/ms.*//')
+    llc_ms=$(grep -E '^ *llc(-[0-9]+)?( \(per-module\))? +[0-9]' "$log_file" | tail -1 | sed -E 's/.*llc(-[0-9]+)?( \(per-module\))? *//; s/,//g; s/ms.*//')
 
     # Per-phase baselines (milliseconds) and thresholds (baseline × 1.5).
     # These match the 2026-04-10 steady state with parallel codegen + parallel llc.
@@ -260,63 +261,59 @@ resolve_compiler() {
 # be necessary but is kept as a safety net until verified.
 run_with_pty() {
     local rc=0
-    script -qec "$*" /dev/null || rc=$?
+    local command
+    printf -v command '%q ' "$@"
+    SHELL=/bin/bash script -qec "$command" /dev/null || rc=$?
     return "$rc"
 }
 
+# The reference archive bootstraps a fresh checkout. It is not authoritative
+# for subsequent stages after an explicit runtime rebuild. Never overwrite the
+# input archive with an older one when checking consistency.
+select_runtime() {
+    if [[ ! -e $RUNTIME_A && $RUNTIME_A == "$BUILT_RUNTIME" ]]; then
+        RUNTIME_A="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
+    fi
+    [[ -f $RUNTIME_A && -r $RUNTIME_A && -s $RUNTIME_A ]] || die "Missing runtime archive: $RUNTIME_A"
+    export BLOOD_RUST_RUNTIME="$RUNTIME_A"
+}
+
 copy_runtime() {
-    local bootstrap_rt="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
-
-    if [ -f "$RUNTIME_A" ]; then
-        cp -f "$RUNTIME_A" "$BUILD_DIR/libblood_runtime.a"
-    elif [ -f "$bootstrap_rt" ]; then
-        warn "RUNTIME_A not found at $RUNTIME_A — using bootstrap copy"
-        cp -f "$bootstrap_rt" "$BUILD_DIR/libblood_runtime.a"
-    else
-        die "No runtime archive found. Need either:\n  $RUNTIME_A (run: build blood_runtime)\n  $bootstrap_rt (committed with bootstrap/seed)"
-    fi
+    local dest="$BUILD_DIR/libblood_runtime.a"
+    select_runtime
+    if [[ ! $RUNTIME_A -ef $dest ]]; then cp -f -- "$RUNTIME_A" "$dest"; fi
 }
 
-# Verify the runtime archive matches the bootstrap version.
-# Different compiler generations produce different archives; using the wrong
-# one causes stale-reference crashes during self-compilation.
 check_runtime_consistency() {
-    local bootstrap_rt="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
-    [ -f "$bootstrap_rt" ] || return 0  # No bootstrap runtime to compare against
-
-    local build_rt="$BUILD_DIR/libblood_runtime.a"
-    [ -f "$build_rt" ] || return 0  # Will be copied by copy_runtime
-
-    local bh bld_h
-    bh=$(md5sum "$bootstrap_rt" | cut -d' ' -f1)
-    bld_h=$(md5sum "$build_rt" | cut -d' ' -f1)
-    if [ "$bh" != "$bld_h" ]; then
-        warn "Runtime archive mismatch: build/ differs from bootstrap/"
-        warn "  bootstrap: $bh"
-        warn "  build:     $bld_h"
-        warn "Fixing: copying bootstrap runtime to build/"
-        cp -f "$bootstrap_rt" "$build_rt"
-        # Also update the default RUNTIME_A location if it exists and differs
-        if [ -f "$RUNTIME_A" ]; then
-            local ra_h
-            ra_h=$(md5sum "$RUNTIME_A" | cut -d' ' -f1)
-            if [ "$ra_h" != "$bh" ]; then
-                cp -f "$bootstrap_rt" "$RUNTIME_A"
-            fi
-        fi
-    fi
+    select_runtime
+    cmp -s -- "$RUNTIME_A" "$BUILD_DIR/libblood_runtime.a" ||
+        die "Runtime changed since first_gen. Rebuild first_gen with RUNTIME_A=$RUNTIME_A"
 }
 
-# Clear all compiler IR caches across the repo and the centralized ~/.blood/cache.
+# Rebuild the runtime with the current sources even on a pristine checkout.
+# Using a random pre-existing first_gen here made the gate depend on stale tools.
+build_candidate_runtime() {
+    local fg="$BUILD_DIR/first_gen"
+    if [[ -x $SEED_COMPILER ]]; then fg=$SEED_COMPILER; fi
+    # Even IR-only mode on older seeds performs runtime discovery. Select
+    # the committed input until the fresh output exists and verifies.
+    local seed_rt="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
+    [[ -s $seed_rt ]] || die "Missing bootstrap runtime: $seed_rt"
+    BLOOD_RUST_RUNTIME="$seed_rt" RUNTIME_COMPILER="$fg" do_build_blood_runtime
+    RUNTIME_A="$BUILT_RUNTIME"
+    select_runtime
+}
+
+# Operate on this build only. Do not remove caches belonging to other checkouts.
 clear_all_caches() {
-    rm -rf "$BUILD_DIR/.content_hashes" "$BUILD_DIR/obj/.hashes" "$BUILD_DIR/.blood-cache" 2>/dev/null
-    rm -rf "${HOME}/.blood/cache" 2>/dev/null
-    find "$REPO_ROOT" -name ".blood-cache" -type d -not -path '*/.claude/*' -exec rm -rf {} + 2>/dev/null || true
+    rm -rf -- "$BUILD_DIR/.content_hashes" "$BUILD_DIR/obj/.hashes" "$BUILD_DIR/.blood-cache" "$BUILD_DIR/.golden-cache"
+    find "$BUILD_DIR" -type f -name '*.o.blood-key' -delete
 }
 
 check_zombies() {
     local procs
-    procs=$(pgrep -af "(first_gen|second_gen|third_gen) build" 2>/dev/null | grep -v "$$" || true)
+    # Report actual compiler PIDs only, never the invoking shell's arguments.
+    procs=$(pgrep -l -x 'first_gen|second_gen|third_gen' 2>/dev/null || true)
     if [ -n "$procs" ]; then
         warn "Existing compiler processes detected:"
         printf "%s\n" "$procs" | sed 's/^/    /'
@@ -370,7 +367,7 @@ do_build_cargo() {
 do_build_first_gen() {
     local flags="${1:-}"
 
-    check_runtime_consistency
+    select_runtime
 
     # Find a compiler to bootstrap with: seed binary (preferred) or blood-rust (legacy fallback)
     local bootstrap_compiler=""
@@ -387,6 +384,9 @@ do_build_first_gen() {
 
     # Clear all caches — cached IR is compiler-version-specific.
     clear_all_caches
+    # Older seeds glob every split module, even with --no-cache. Do not
+    # compile or link leftovers from renamed modules or interrupted builds.
+    rm -f -- "$BUILD_DIR"/obj/*.ll "$BUILD_DIR"/obj/*.o
 
     # Pass --no-cache: populating the per-function content hash cache on a
     # clean build is ~232s of pure I/O waste (2551 functions × ~91ms each
@@ -396,7 +396,7 @@ do_build_first_gen() {
     step "Building first_gen with $(basename "$bootstrap_compiler")"
     local start_ts rc=0
     start_ts=$(date +%s)
-    $bootstrap_compiler build main.blood --timings --no-cache --split-modules -o "$BUILD_DIR/first_gen.ll" $flags ${BLOOD_EXTRA_COMPILER_FLAGS:-} || rc=$?
+    "$bootstrap_compiler" build main.blood --timings --no-cache --split-modules -o "$BUILD_DIR/first_gen.ll" $flags ${BLOOD_EXTRA_COMPILER_FLAGS:-} || rc=$?
     if [ "$rc" -ne 0 ]; then
         fail "Build failed ($(basename "$bootstrap_compiler")): $(decode_exit $rc)"
         return 1
@@ -472,24 +472,6 @@ do_build_second_gen() {
     [ -f "$BUILD_DIR/first_gen" ] || die "first_gen not found. Run: ./build_selfhost.sh build first_gen"
 
     check_runtime_consistency
-
-    # Guard: verify first_gen is linked against the same runtime we'll use for
-    # second_gen. If first_gen was built by a different seed or manually copied,
-    # the runtime linkage may be wrong, causing stale-reference crashes.
-    # The build-dir runtime was set by copy_runtime at the end of build first_gen.
-    local build_rt="$BUILD_DIR/libblood_runtime.a"
-    local bootstrap_rt="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
-    if [ -f "$build_rt" ] && [ -f "$bootstrap_rt" ]; then
-        local bh bld_h
-        bh=$(md5sum "$bootstrap_rt" | cut -d' ' -f1)
-        bld_h=$(md5sum "$build_rt" | cut -d' ' -f1)
-        if [ "$bh" != "$bld_h" ]; then
-            warn "Runtime still mismatched after check_runtime_consistency."
-            warn "This usually means first_gen was built with a different runtime."
-            warn "Forcing bootstrap runtime for consistency."
-            cp -f "$bootstrap_rt" "$build_rt"
-        fi
-    fi
 
     clear_all_caches
 
@@ -567,7 +549,7 @@ do_build_third_gen() {
     printf "  second_gen: %s (%s bytes)\n" "$hash2" "$(wc -c < "$BUILD_DIR/second_gen")"
     printf "  third_gen:  %s (%s bytes)\n" "$hash3" "$(wc -c < "$BUILD_DIR/third_gen")"
 
-    if [ "$hash2" = "$hash3" ]; then
+    if cmp -s -- "$BUILD_DIR/second_gen" "$BUILD_DIR/third_gen"; then
         ok "Byte-identical — bootstrap verified"
     else
         fail "NOT byte-identical — bootstrap FAILED"
@@ -622,8 +604,8 @@ do_build_blood_runtime() {
 
     local rt_dir="$REPO_ROOT/runtime/blood-runtime"
     local rt_build="$rt_dir/build/debug"
-    local fg="$BUILD_DIR/first_gen"
-    [ -f "$fg" ] || die "first_gen not found. Run: ./build_selfhost.sh build first_gen"
+    local fg="${RUNTIME_COMPILER:-$BUILD_DIR/first_gen}"
+    [[ -f $fg && -x $fg ]] || die "Runtime compiler unavailable: $fg. Run: ./build_selfhost.sh build first_gen"
     [ -f "$rt_dir/lib.blood" ] || die "Blood runtime source not found at $rt_dir/lib.blood"
     [ -f "$rt_dir/rt_mprompt_shim.c" ] || die "rt_mprompt_shim.c not found at $rt_dir/rt_mprompt_shim.c"
     [ -f "$rt_dir/rt_hashmap.c" ] || die "rt_hashmap.c not found at $rt_dir/rt_hashmap.c"
@@ -633,15 +615,10 @@ do_build_blood_runtime() {
 
     mkdir -p "$rt_build"
 
-    # libmprompt is embedded in libblood_runtime_blood.a so every downstream
-    # link inherits mp_* symbols via the Blood runtime archive — no separate
-    # -lmprompt flag threading through main.blood's 5 emit sites.
+    # Embed freshly compiled vendor objects. Their presence alone says
+    # nothing about changes to the unity build, headers or assembly.
     local mp_build="$REPO_ROOT/vendor/libmprompt/build"
-    if [ ! -f "$mp_build/libmprompt.a" ] \
-       || [ ! -f "$mp_build/mprompt.o" ] \
-       || [ ! -f "$mp_build/longjmp_amd64.o" ]; then
-        do_build_libmprompt
-    fi
+    do_build_libmprompt
 
     step "Compiling Blood runtime to LLVM IR${debug_alloc:+ (debug-alloc mode)}"
     "$fg" build --emit llvm-ir --no-cache --build-dir "$rt_dir/build" "$rt_dir/lib.blood"
@@ -713,116 +690,135 @@ do_test_golden() {
     local bin="${1:-$BUILD_DIR/first_gen}"
     [ -f "$bin" ] || die "$bin not found"
     [ -d "$GOLDEN_TESTS" ] || die "Golden tests not found at $GOLDEN_TESTS"
-
+    [[ -x $bin ]] || die "Compiler not executable: $bin"
+    # A bare name must not resolve to a different compiler via PATH at exec.
+    [[ $bin == /* ]] || bin="$PWD/$bin"
+    [[ -x $(command -v "$LLC") && -x $(command -v "$CLANG") ]] || die "LLVM tools not executable"
     check_staleness "$bin"
 
-    # Parallelism: use available cores
+    # Cap concurrent compiler processes on memory-limited hosts. xargs -P 0
+    # means unlimited parallelism, so reject it before touching the cache.
     local jobs
     jobs=$(nproc 2>/dev/null || echo 4)
-
-    # Incremental cache: per-compiler, invalidated when compiler changes
-    local cache_dir="$BUILD_DIR/.golden-cache/$(basename "$bin")"
-    local compiler_mtime
-    compiler_mtime=$(stat -c '%Y' "$bin")
-
-    if [ "$FORCE" = "--force" ]; then
-        rm -rf "$cache_dir"
-    elif [ -f "$cache_dir/.mtime" ]; then
-        if [ "$(cat "$cache_dir/.mtime")" != "$compiler_mtime" ]; then
-            rm -rf "$cache_dir"
+    if [[ -n ${GOLDEN_JOBS:-} ]]; then
+        if ! [[ $GOLDEN_JOBS =~ ^[1-9][0-9]{0,9}$ ]] || (( GOLDEN_JOBS > 2147483647 )); then
+            die "GOLDEN_JOBS must be a decimal integer from 1 to 2147483647 (no leading zeros)"
+        fi
+        if (( GOLDEN_JOBS < jobs )); then
+            jobs=$GOLDEN_JOBS
         fi
     fi
-    mkdir -p "$cache_dir"
-    echo "$compiler_mtime" > "$cache_dir/.mtime"
 
-    # Temp dir for per-test result files
-    local results_dir
-    results_dir=$(mktemp -d)
-
-    # Enumerate tests
     local test_files=("$GOLDEN_TESTS"/t[0-9][0-9]_*.blood)
+    [ -f "${test_files[0]}" ] || die "No golden tests found in $GOLDEN_TESTS"
     local total=${#test_files[@]}
-
     step "Running golden tests through $(basename "$bin") ($total tests, $jobs workers)"
+
+    # Hash once per invocation, not once per worker. A stored result represents
+    # this driver, compiler, runtime, LLVM tools and standard library. Source
+    # names participate too: adding/removing a helper can change resolution.
+    local cache_dir="$BUILD_DIR/.golden-cache/$(basename "$bin")" results_dir
+    results_dir=$(mktemp -d) || die "Cannot create golden result directory"
+    mkdir -p "$cache_dir"
+    local runtime="$BLOOD_RUST_RUNTIME" context='' suite=''
+    [ -f "$runtime" ] || runtime="$(dirname "$bin")/libblood_runtime.a"
+    if [[ -f $runtime && -d $STDLIB_PATH ]]; then
+        context=$({
+            sha256sum -z -- "$bin" "$runtime" "$DIR/build_selfhost.sh" \
+                "$(command -v "$LLC")" "$(command -v "$CLANG")" || exit 1
+            find -L "$STDLIB_PATH" -type f -name '*.blood' -print0 |
+                LC_ALL=C sort -z | xargs -0 -r sha256sum -z --
+        } | sha256sum) || context=''
+        context=${context%% *}
+    fi
+    if [[ -n $context ]]; then
+        suite=$(find -L "$GOLDEN_TESTS" -type f -name '*.blood' -print0 |
+            LC_ALL=C sort -z | xargs -0 -r sha256sum -z -- | sha256sum) || suite=''
+        suite=${suite%% *}
+    fi
+    # Keep standalone tests incremental on edits. For potential imports or
+    # macro expansions, require a match on the *entire* fixture tree instead.
+    local -A dependencies=() keys=()
+    local src name record key previous
+    if [[ -n $suite ]]; then
+        local grep_rc=0
+        grep -lZ -E 'mod|use|include|[!#]' -- "${test_files[@]}" > "$results_dir/deps" || grep_rc=$?
+        (( grep_rc <= 1 )) || die "Cannot classify golden dependencies"
+        while IFS= read -r -d '' src; do dependencies["$src"]=1; done < "$results_dir/deps"
+        sha256sum -z -- "${test_files[@]}" > "$results_dir/inputs" || die "Cannot fingerprint golden inputs"
+        while IFS= read -r -d '' record; do
+            src=${record:66}
+            key="$context:${record:0:64}"
+            [[ ! ${dependencies[$src]+yes} ]] || key="$key:$suite"
+            keys["$src"]=$key
+        done < "$results_dir/inputs"
+    fi
+    local -a pending=()
+    local -A hits=()
+    for src in "${test_files[@]}"; do
+        name=${src##*/}; name=${name%.blood}
+        key=${keys[$src]:-}
+        if [[ -n $key && $FORCE != --force && -f $cache_dir/$name ]] &&
+           IFS= read -r previous < "$cache_dir/$name" && [[ $previous == "$key:PASS" ]]; then
+            hits["$src"]=1
+            continue
+        fi
+        pending+=("$src")
+    done
 
     # ── Per-test worker (runs in subshell via xargs) ──────────────────────
     _gt_worker() {
-        local src="$1" bin="$2" stdlib="$3" cache_dir="$4" results_dir="$5"
-        local name
-        name=$(basename "$src" .blood)
-        local rf="$results_dir/$name.result"
-        local of="$results_dir/$name.output"
+        local bin="$1" stdlib="$2" results_dir="$3" src="$4"
+        local name=${src##*/} header=''
+        name=${name%.blood}
+        local rf="$results_dir/$name.result" of="$results_dir/$name.output"
+        IFS= read -r header < "$src" || :
 
-        # Incremental: check source hash against cache
-        local src_hash
-        src_hash=$(md5sum "$src" | cut -d' ' -f1)
-        if [ -f "$cache_dir/$name" ]; then
-            local cached
-            cached=$(cat "$cache_dir/$name")
-            if [ "${cached%%:*}" = "$src_hash" ]; then
-                echo "CACHED_${cached#*:}" > "$rf"
-                return 0
-            fi
-        fi
-
-        # ── COMPILE_FAIL ──
-        if head -1 "$src" | grep -q '^// COMPILE_FAIL:'; then
-            local tmpdir stderr_file build_failed=0
-            tmpdir=$(mktemp -d)
+        # Only a compiler diagnostic counts as rejection. Missing tools, a
+        # timeout, a signal or a mismatched EXPECT are test failures.
+        if [[ $header == '// COMPILE_FAIL:'* ]]; then
+            local tmpdir stderr_file rc=0 pat line
+            tmpdir=$(mktemp -d) || return 1
             stderr_file="$tmpdir/stderr.txt"
-            # Try 'check' first (parse + typeck, no codegen) — covers most
-            # COMPILE_FAIL diagnostics quickly.
-            if ! timeout 30 "$bin" check "$src" --stdlib-path "$stdlib" \
-                    >/dev/null 2>"$stderr_file"; then
-                build_failed=1
-            else
-                # check passed; try full 'build' to catch codegen-time
-                # diagnostics (e.g. silent-miscompile guards introduced in
-                # S104-B that fire only when emitting LLVM IR).
-                if ! timeout 30 "$bin" build "$src" --build-dir "$tmpdir" \
-                        -o "$tmpdir/out" --stdlib-path "$stdlib" \
-                        >/dev/null 2>"$stderr_file"; then
-                    build_failed=1
-                fi
+            timeout 30 "$bin" check "$src" --stdlib-path "$stdlib" \
+                >/dev/null 2>"$stderr_file" || rc=$?
+            if (( rc == 0 )); then
+                # E0806 can arise during codegen. Stop at IR: a failed llc
+                # or linker also prints "error:" but cannot reject Blood code.
+                timeout 30 "$bin" build "$src" --emit llvm-ir --no-cache --build-dir "$tmpdir" \
+                    -o "$tmpdir/out.ll" --stdlib-path "$stdlib" \
+                    >/dev/null 2>"$stderr_file" || rc=$?
             fi
-            if [ "$build_failed" -eq 0 ]; then
-                echo "COMP_FAIL" > "$rf"
-                echo "(expected compile failure, but succeeded)" > "$of"
+            if (( rc != 1 )) || ! grep -Eq '^error(\[E[0-9]+\])?:' "$stderr_file"; then
+                echo "(expected a compiler diagnostic, got exit $rc)" > "$of"
             else
-                local diag_ok=1
-                if grep -q '^// EXPECT: ' "$src"; then
-                    while IFS= read -r line; do
-                        local pat="${line#// EXPECT: }"
-                        if ! grep -qF "$pat" "$stderr_file"; then
-                            diag_ok=0
-                            break
-                        fi
-                    done < <(grep '^// EXPECT: ' "$src")
-                fi
-                if [ "$diag_ok" -eq 1 ]; then
-                    echo "PASS" > "$rf"
-                    echo "$src_hash:PASS" > "$cache_dir/$name"
-                else
-                    echo "PASS_DIAG" > "$rf"
-                    echo "$src_hash:PASS_DIAG" > "$cache_dir/$name"
-                fi
+                while IFS= read -r line || [[ -n $line ]]; do
+                    [[ $line == '// EXPECT:'* ]] || continue
+                    pat=${line#// EXPECT:}; pat=${pat# }
+                    if ! grep -qF -- "$pat" "$stderr_file"; then
+                        printf '(missing diagnostic: %s)\n' "$pat" > "$of"
+                        break
+                    fi
+                done < "$src"
             fi
+            if [[ -e $of ]]; then echo COMP_FAIL > "$rf"; else echo PASS > "$rf"; fi
             rm -rf "$tmpdir"
             return 0
         fi
 
         # ── XFAIL ──
-        if head -1 "$src" | grep -q '^// XFAIL:'; then
+        if [[ $header == '// XFAIL:'* ]]; then
             echo "SKIP" > "$rf"
             return 0
         fi
 
         # ── Normal test: compile + run ──
         local tmpdir
-        tmpdir=$(mktemp -d)
+        tmpdir=$(mktemp -d) || return 1
         # Compile with timeout (prevents compiler hangs)
-        if ! timeout 30 "$bin" build "$src" --build-dir "$tmpdir" \
-                -o "$tmpdir/out" --stdlib-path "$stdlib" >/dev/null 2>&1; then
+        if ! timeout 30 "$bin" build "$src" --no-cache --build-dir "$tmpdir" \
+                -o "$tmpdir/out.ll" --stdlib-path "$stdlib" >/dev/null 2>&1 ||
+                [[ ! -f $tmpdir/out || ! -x $tmpdir/out ]]; then
             echo "COMP_FAIL" > "$rf"
             echo "(compile)" > "$of"
             rm -rf "$tmpdir"
@@ -832,27 +828,41 @@ do_test_golden() {
         local actual exit_code=0 stderr_file="$tmpdir/stderr"
         actual=$(timeout 30 "$tmpdir/out" 2>"$stderr_file") || exit_code=$?
 
-        local expected="" expect_exit=""
-        expected=$(grep '^// EXPECT:' "$src" | sed 's|^// EXPECT: *||' || true)
-        expect_exit=$(grep '^// EXPECT_EXIT:' "$src" | head -1 \
-            | sed 's|^// EXPECT_EXIT: *||' || true)
+        local expected='' expect_exit='' line value have_output=0
+        # A failed read cannot turn an assertion into an empty expectation.
+        if ! cat -- "$src" > "$tmpdir/source"; then
+            echo COMP_FAIL > "$rf"; echo '(cannot read expectations)' > "$of"
+            rm -rf -- "$tmpdir"; return 1
+        fi
+        while IFS= read -r line || [[ -n $line ]]; do
+            case $line in
+                '// EXPECT:'*)
+                    value=${line#// EXPECT:}; value=${value#"${value%%[! ]*}"}
+                    if (( have_output )); then expected+=$'\n'; fi
+                    expected+=$value; have_output=1 ;;
+                '// EXPECT_EXIT:'*)
+                    value=${line#// EXPECT_EXIT:}; expect_exit=${value#"${value%%[! ]*}"} ;;
+            esac
+        done < "$tmpdir/source"
         local effective_exit="${expect_exit:-0}"
 
         local exit_ok=0
         if [ "$effective_exit" = "nonzero" ]; then
-            [ "$exit_code" -ne 0 ] && exit_ok=1
+            # A deliberate Blood panic ends with SIGABRT and a diagnostic.
+            # Do not count timeouts, missing executables, SIGFPE or SIGSEGV.
+            if (( exit_code > 0 && exit_code < 124 )); then exit_ok=1
+            elif (( exit_code == 134 )) && grep -q '^panic:' "$stderr_file"; then exit_ok=1; fi
         elif [ "$exit_code" = "$effective_exit" ]; then
             exit_ok=1
         fi
 
         local stdout_ok=1
-        if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
+        if (( have_output )) && [[ $actual != "$expected" ]]; then
             stdout_ok=0
         fi
 
         if [ "$exit_ok" -eq 1 ] && [ "$stdout_ok" -eq 1 ]; then
             echo "PASS" > "$rf"
-            echo "$src_hash:PASS" > "$cache_dir/$name"
         else
             echo "RUN_FAIL" > "$rf"
             {
@@ -873,49 +883,33 @@ do_test_golden() {
     }
     export -f _gt_worker
 
-    # ── Dispatch tests in parallel ────────────────────────────────────────
-    printf '%s\n' "${test_files[@]}" | \
-        xargs -P "$jobs" -I{} bash -c '_gt_worker "$@"' _ {} \
-            "$bin" "$STDLIB_PATH" "$cache_dir" "$results_dir" || true
+    # NUL-delimited filenames survive whitespace and apostrophes. No child
+    # process at all for an unchanged case, including during aggregation.
+    local dispatch_rc=0
+    if (( ${#pending[@]} )); then
+        printf '%s\0' "${pending[@]}" | xargs -0 -n 1 -P "$jobs" \
+            bash -c '_gt_worker "$@"' _ "$bin" "$STDLIB_PATH" "$results_dir" || dispatch_rc=$?
+    fi
 
-    # ── Aggregate results (in test-name order) ────────────────────────────
-    local pass=0 comp_fail=0 run_fail=0 skip=0 diag_miss=0 cached=0
-
+    local pass=0 comp_fail=0 run_fail=0 skip=0 cached=0 result rf of
     for src in "${test_files[@]}"; do
-        local name
-        name=$(basename "$src" .blood)
-        local rf="$results_dir/$name.result"
-
-        if [ ! -f "$rf" ]; then
-            fail "$name (no result — worker crashed?)"
-            comp_fail=$((comp_fail + 1))
+        name=${src##*/}; name=${name%.blood}
+        if [[ ${hits[$src]+yes} ]]; then
+            [ "$QUIET" = "--quiet" ] || ok "$name (cached)"
+            pass=$((pass + 1)); cached=$((cached + 1))
             continue
         fi
-
-        local result
-        result=$(cat "$rf")
-        local of="$results_dir/$name.output"
-
+        rf="$results_dir/$name.result"
+        of="$results_dir/$name.output"
+        result=''
+        if [[ -f $rf ]]; then IFS= read -r result < "$rf" || result=''; fi
         case "$result" in
             PASS)
                 [ "$QUIET" = "--quiet" ] || ok "$name"
                 pass=$((pass + 1))
-                ;;
-            PASS_DIAG)
-                [ "$QUIET" = "--quiet" ] || ok "$name (reject ok, diagnostic mismatch)"
-                pass=$((pass + 1))
-                diag_miss=$((diag_miss + 1))
-                ;;
-            CACHED_PASS)
-                [ "$QUIET" = "--quiet" ] || ok "$name (cached)"
-                pass=$((pass + 1))
-                cached=$((cached + 1))
-                ;;
-            CACHED_PASS_DIAG)
-                [ "$QUIET" = "--quiet" ] || ok "$name (cached, diagnostic mismatch)"
-                pass=$((pass + 1))
-                diag_miss=$((diag_miss + 1))
-                cached=$((cached + 1))
+                if [[ -n ${keys[$src]:-} ]]; then
+                    printf '%s:PASS\n' "${keys[$src]}" > "$cache_dir/$name"
+                fi
                 ;;
             COMP_FAIL)
                 local detail=""
@@ -935,7 +929,12 @@ do_test_golden() {
             SKIP)
                 skip=$((skip + 1))
                 ;;
+            *)
+                fail "$name (missing or invalid worker result)"
+                comp_fail=$((comp_fail + 1))
+                ;;
         esac
+        if [[ $result != PASS ]]; then rm -f -- "$cache_dir/$name"; fi
     done
 
     rm -rf "$results_dir"
@@ -944,10 +943,8 @@ do_test_golden() {
         "$pass" "$comp_fail" "$run_fail" "$skip" "$total"
     [ "$cached" -gt 0 ] && printf "  (cached: %d)" "$cached"
     printf "\n"
-    if [ "$diag_miss" -gt 0 ]; then
-        warn "Diagnostic mismatches: $diag_miss (compile-fail tests that reject correctly but emit wrong message)"
-    fi
-    [ "$((comp_fail + run_fail))" -eq 0 ] && return 0 || return 1
+    if (( dispatch_rc )); then fail "Golden worker dispatch failed (exit $dispatch_rc)"; fi
+    (( dispatch_rc == 0 && comp_fail == 0 && run_fail == 0 && pass + skip == total ))
 }
 
 do_test_golden_blood() {
@@ -1454,6 +1451,7 @@ Usage: ./build_selfhost.sh [command] [args] [-q|--quiet]
 
 Build:
   build first_gen     Build first_gen from seed compiler (bootstrap/seed)
+  build first_gen --with-runtime   First rebuild the runtime from source with the seed
   build first_gen --relink
                       Fast path: skip selfhost compilation, just re-run
                       clang-18 link against existing build/obj/*.o and
@@ -1485,7 +1483,8 @@ Diagnostics:
   metrics             Show build size/time trends from .logs/metrics.jsonl
 
 Workflow:
-  gate [--quick]      Full bootstrap pipeline + update seed on success
+  gate [--quick|--verify-only] Full bootstrap pipeline + update seed on success
+                      --verify-only: build fresh runtime and all generations; leave seed unchanged
                       --quick: skip first_gen/second_gen builds (assumes already verified)
   run <file> [compiler] [flags...]  Compile and run a file (extra flags passed to compiler)
   diff <file>         Compare blood-rust vs first_gen output
@@ -1525,11 +1524,11 @@ case "${1:-status}" in
             first_gen)
                 # Check for --relink flag anywhere in remaining args
                 _relink=false
+                _with_runtime=false
                 for _arg in "${@:3}"; do
-                    if [ "$_arg" = "--relink" ]; then
-                        _relink=true
-                    fi
+                    case "$_arg" in --relink) _relink=true ;; --with-runtime) _with_runtime=true ;; esac
                 done
+                if $_with_runtime; then build_candidate_runtime; fi
                 if $_relink; then
                     do_relink_first_gen
                 else
@@ -1554,7 +1553,7 @@ case "${1:-status}" in
             all)
                 PIPELINE_START=$(date +%s)
 
-                do_build_blood_runtime
+                build_candidate_runtime
                 do_build_first_gen "--timings"
                 do_test_golden "$BUILD_DIR/first_gen"
                 do_build_second_gen
@@ -1578,6 +1577,7 @@ case "${1:-status}" in
     test)
         case "${2:-golden}" in
             golden)
+                select_runtime
                 do_test_golden "$(resolve_compiler "${3:-first_gen}")"
                 ;;
             dispatch)
@@ -1807,30 +1807,43 @@ case "${1:-status}" in
         PIPELINE_START=$(date +%s)
 
         _gate_quick=false
-        if [[ "${2:-}" == "--quick" || "${2:-}" == "-q" ]]; then
-            _gate_quick=true
-        fi
+        _verify_only=false
+        for arg in "${@:2}"; do
+            case "$arg" in
+                --quick) _gate_quick=true ;;
+                --verify-only) _verify_only=true ;;
+                *) die "Unknown gate option: $arg" ;;
+            esac
+        done
+        if $_gate_quick && $_verify_only; then die "--verify-only requires the full gate"; fi
 
         if $_gate_quick; then
             # Quick gate: skip first_gen/second_gen builds + golden tests.
             # Assumes both already exist and are verified.
             if [[ ! -f "$BUILD_DIR/first_gen" ]]; then
-                fail "gate --quick: $BUILD_DIR/first_gen not found. Run full gate instead."
+                die "gate --quick: $BUILD_DIR/first_gen not found. Run full gate instead."
             fi
             if [[ ! -f "$BUILD_DIR/second_gen" ]]; then
-                fail "gate --quick: $BUILD_DIR/second_gen not found. Run full gate instead."
+                die "gate --quick: $BUILD_DIR/second_gen not found. Run full gate instead."
             fi
             step "Bootstrap gate (quick): third_gen byte-compare + seed update"
             do_build_third_gen
         else
-            step "Bootstrap gate: full pipeline + seed update"
+            step "Bootstrap gate: full pipeline"
 
-            do_build_blood_runtime
+            build_candidate_runtime
             do_build_first_gen "--timings"
-            do_test_golden "$BUILD_DIR/first_gen" || warn "first_gen golden: some tests failed (non-fatal for gate)"
+            # A fixed point cannot justify promoting a compiler that failed its tests.
+            FORCE=--force do_test_golden "$BUILD_DIR/first_gen"
             do_build_second_gen
-            do_test_golden "$BUILD_DIR/second_gen" || warn "second_gen golden: some tests failed (non-fatal for gate)"
+            FORCE=--force do_test_golden "$BUILD_DIR/second_gen"
             do_build_third_gen
+        fi
+
+        check_runtime_consistency
+        if $_verify_only; then
+            ok "Bootstrap gate PASSED. Verification only; bootstrap files untouched."
+            exit 0
         fi
 
         # third_gen byte-identical check is inside do_build_third_gen.
@@ -1926,7 +1939,6 @@ SEEDMETA
         find "${DIR}" -name ".blood-cache" -type d -exec rm -rf {} + 2>/dev/null || true
         rm -rf "${DIR}"/*.blood_objs "${DIR}"/tests/*.blood_objs
         rm -f "${DIR}"/*.ll "${DIR}"/*.o
-        rm -rf "${HOME}"/.blood*/cache/
         ok "Build artifacts and caches removed"
         ;;
 
@@ -1943,7 +1955,6 @@ SEEDMETA
         find "${DIR}" -name ".blood-cache" -type d -exec rm -rf {} + 2>/dev/null || true
         rm -rf "${DIR}"/*.blood_objs "${DIR}"/tests/*.blood_objs
         rm -f "${DIR}"/*.ll "${DIR}"/*.o
-        rm -rf "${HOME}"/.blood*/cache/
         ok "Build artifacts, caches, and logs removed"
         ;;
 

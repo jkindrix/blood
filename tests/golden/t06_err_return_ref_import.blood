@@ -1,0 +1,10 @@
+// COMPILE_FAIL: E0503
+// EXPECT: error[E0503]: cannot return reference to local variable
+// EXPECT: t06_err_return_ref_import_lib.blood:6:5
+// EXPECT: &local_value
+mod t06_err_return_ref_import_lib;
+
+fn main() -> i32 {
+    let r = t06_err_return_ref_import_lib.bad();
+    0
+}

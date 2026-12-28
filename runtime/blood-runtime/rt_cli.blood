@@ -3,12 +3,43 @@
 mod libc;
 mod alloc;
 mod print;
+mod rt_panic;
 mod rt_string;
+
+// The single pending request belongs to this thread, not to a process or
+// a shared scheduler. Repeated requests coalesce. Clear before yielding.
+#[thread_local]
+static mut PREEMPT_REQUESTED: i64 = 0;
+
+#[export_name = "__builtin_safepoint_request"]
+pub fn rt_safepoint_request() {
+    @unsafe { PREEMPT_REQUESTED = 1; }
+}
+
+#[export_name = "__builtin_safepoint_clear"]
+pub fn rt_safepoint_clear() {
+    @unsafe { PREEMPT_REQUESTED = 0; }
+}
+
+#[export_name = "__builtin_safepoint_check"]
+pub fn rt_safepoint_check() {
+    // SAFETY: only the current thread can observe or change this TLS slot.
+    @unsafe {
+        if PREEMPT_REQUESTED != 0 {
+            PREEMPT_REQUESTED = 0;
+            libc.sys_sched_yield();
+        }
+    }
+}
 
 // ============================================================================
 // CLI argument storage
 // ============================================================================
 
+// The runtime initializes these process-wide borrowed views once, before
+// entering user code or starting workers. Avoid allocating per args_join call.
+static mut JOINED_ADDR: i64 = 0;
+static mut JOINED_LEN: i64 = 0;
 static mut ARG_COUNT: i32 = 0;
 static mut ARG_PTRS: *mut u8 = @unsafe { 0 as *mut u8 };  // ptr to array of char*
 
@@ -18,6 +49,9 @@ pub fn rt_blood_init_args(argc: i32, argv: *mut u8) {
     @unsafe {
         ARG_COUNT = argc;
         ARG_PTRS = argv;
+        let text = if argc == 1 { rt_args_get(0) } else { join_arguments() };
+        JOINED_ADDR = alloc.ptr_to_addr(text.data);
+        JOINED_LEN = text.len;
     }
 }
 
@@ -42,6 +76,44 @@ pub fn rt_args_get(index: i32) -> rt_string.FatStr {
         let len: u64 = libc.sys_strlen(alloc.addr_to_cptr(cstr_ptr));
         rt_string.FatStr { data: alloc.addr_to_ptr(cstr_ptr), len: len as i64 }
     }
+}
+
+// { ptr, i64 } @args_join() -> &str
+#[export_name = "args_join"]
+pub fn rt_args_join() -> rt_string.FatStr {
+    @unsafe { rt_string.FatStr { data: alloc.addr_to_ptr(JOINED_ADDR), len: JOINED_LEN } }
+}
+
+fn join_arguments() -> rt_string.FatStr {
+    // Include argv[0]. Count separators by index, not by the number of bytes
+    // copied: an empty argument still has a place in the result.
+    let count = rt_args_count();
+    let mut len: i64 = 0;
+    for i in 0i32..count {
+        let arg = rt_args_get(i);
+        if i > 0 { len += 1; }
+        // Upper 32 bits of a Blood &str length are reserved for its generation.
+        if arg.len > 0xFFFFFFFF - len { rt_panic.rt_panic("args_join: arguments too long"); }
+        len += arg.len;
+    }
+    if len == 0 { return rt_string.FatStr { data: alloc.addr_to_ptr(0), len: 0 }; }
+
+    // As for str_concat, return independent storage, never a view into a local String.
+    let buf = alloc.rt_blood_alloc_simple(len);
+    let mut pos: i64 = 0;
+    for i in 0i32..count {
+        if i > 0 {
+            // SAFETY: the first pass reserved one byte for this separator.
+            @unsafe { ptr_write_u8((buf + pos) as u64, 32); }
+            pos += 1;
+        }
+        let arg = rt_args_get(i);
+        if arg.len > 0 {
+            alloc.rt_blood_memcpy(buf + pos, alloc.ptr_to_addr(arg.data), arg.len);
+            pos += arg.len;
+        }
+    }
+    rt_string.FatStr { data: alloc.addr_to_ptr(buf), len: len }
 }
 
 // ============================================================================
@@ -135,7 +207,7 @@ pub fn rt_blood_set_stack_size() {
 
     // struct rlimit { rlim_cur: u64, rlim_max: u64 } = 16 bytes
     let mut buf: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let buf_ptr: *mut u8 = &mut buf[0];
+    let buf_ptr: *mut u8 = &mut buf[0] as *mut u8;
 
     let rc = libc.sys_getrlimit(rlimit_stack, buf_ptr);
     if rc != 0 {

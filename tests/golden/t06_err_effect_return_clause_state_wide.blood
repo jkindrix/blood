@@ -1,0 +1,15 @@
+// COMPILE_FAIL: a discarded state-only result must still fit one i64
+// EXPECT: not yet implemented: the result of this handler's `return` clause is 24 bytes
+
+effect Read { op read() -> i32; }
+
+deep handler Message for Read {
+    let text: String
+    return(x) { text }
+    op read() { resume(7) }
+}
+
+fn main() -> i32 {
+    with Message { text: String.from("wide") } handle { perform Read.read() };
+    0
+}

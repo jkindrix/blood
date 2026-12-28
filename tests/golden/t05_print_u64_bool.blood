@@ -1,0 +1,17 @@
+// Test: unsigned decimal and boolean output stay in order with print_str.
+// EXPECT: 0|9223372036854775808|18446744073709551615 us
+// EXPECT: true/false!
+fn main() -> i32 {
+    print_u64(0);
+    print_str("|");
+    print_u64(9223372036854775808);
+    print_str("|");
+    print_u64(18446744073709551615);
+    println_str(" us");
+
+    print_bool(true);
+    print_str("/");
+    print_bool(false);
+    println_str("!");
+    0
+}

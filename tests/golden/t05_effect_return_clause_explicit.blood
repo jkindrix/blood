@@ -1,0 +1,18 @@
+// An explicit return determines the result even when the block never falls through.
+// EXPECT: 10
+
+effect Pick {
+    op val() -> i32;
+}
+
+deep handler Choice for Pick {
+    return(n) { return n + 3; }
+    op val() { resume(7) }
+}
+
+fn main() -> i32 {
+    let got: i32 = with Choice {} handle { perform Pick.val() };
+    println_int(got);
+    if got != 10 { return 1; }
+    0
+}

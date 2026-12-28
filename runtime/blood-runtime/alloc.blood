@@ -171,50 +171,42 @@ fn is_live(a: i64) -> bool { a > 1 }
 
 fn ht_read_addr(idx: i64) -> i64 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ADDRS) + idx * 8);
-        ptr_read_i64(p)
+        ptr_read_i64((ptr_to_addr(HT_ADDRS) + idx * 8) as u64)
     }
 }
 fn ht_write_addr(idx: i64, val: i64) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_ADDRS) + idx * 8);
-        ptr_write_i64(p, val);
+        ptr_write_i64((ptr_to_addr(HT_ADDRS) + idx * 8) as u64, val);
     }
 }
 fn ht_read_gen(idx: i64) -> i32 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_GENS) + idx * 4);
-        ptr_read_i32(p)
+        ptr_read_i32((ptr_to_addr(HT_GENS) + idx * 4) as u64)
     }
 }
 fn ht_write_gen(idx: i64, val: i32) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_GENS) + idx * 4);
-        ptr_write_i32(p, val);
+        ptr_write_i32((ptr_to_addr(HT_GENS) + idx * 4) as u64, val);
     }
 }
 fn ht_read_size(idx: i64) -> i64 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_SIZES) + idx * 8);
-        ptr_read_i64(p)
+        ptr_read_i64((ptr_to_addr(HT_SIZES) + idx * 8) as u64)
     }
 }
 fn ht_write_size(idx: i64, val: i64) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_SIZES) + idx * 8);
-        ptr_write_i64(p, val);
+        ptr_write_i64((ptr_to_addr(HT_SIZES) + idx * 8) as u64, val);
     }
 }
 fn ht_read_source(idx: i64) -> i32 {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_SOURCES) + idx * 4);
-        ptr_read_i32(p)
+        ptr_read_i32((ptr_to_addr(HT_SOURCES) + idx * 4) as u64)
     }
 }
 fn ht_write_source(idx: i64, val: i32) {
     @unsafe {
-        let p: *mut u8 = addr_to_ptr(ptr_to_addr(HT_SOURCES) + idx * 4);
-        ptr_write_i32(p, val);
+        ptr_write_i32((ptr_to_addr(HT_SOURCES) + idx * 4) as u64, val);
     }
 }
 
@@ -301,10 +293,10 @@ fn ht_grow() {
 
         let new_cap: i64 = old_cap * 2;
         HT_CAP = new_cap;
-        HT_ADDRS = libc.sys_calloc(new_cap, 8);
-        HT_GENS = libc.sys_calloc(new_cap, 4);
-        HT_SIZES = libc.sys_calloc(new_cap, 8);
-        HT_SOURCES = libc.sys_calloc(new_cap, 4);
+        HT_ADDRS = libc.sys_calloc(new_cap as u64, 8);
+        HT_GENS = libc.sys_calloc(new_cap as u64, 4);
+        HT_SIZES = libc.sys_calloc(new_cap as u64, 8);
+        HT_SOURCES = libc.sys_calloc(new_cap as u64, 4);
         HT_COUNT = 0;
         HT_LIVE = 0;
 
@@ -315,15 +307,11 @@ fn ht_grow() {
         // Rehash live entries from old table
         let mut i: i64 = 0;
         while i < old_cap {
-            let old_p: *mut u8 = addr_to_ptr(ptr_to_addr(old_addrs) + i * 8);
-            let a: i64 = ptr_read_i64(old_p);
+            let a: i64 = ptr_read_i64((ptr_to_addr(old_addrs) + i * 8) as u64);
             if is_live(a) {
-                let gp: *mut u8 = addr_to_ptr(ptr_to_addr(old_gens) + i * 4);
-                let g: i32 = ptr_read_i32(gp);
-                let sp: *mut u8 = addr_to_ptr(ptr_to_addr(old_sizes) + i * 8);
-                let s: i64 = ptr_read_i64(sp);
-                let srcp: *mut u8 = addr_to_ptr(ptr_to_addr(old_sources) + i * 4);
-                let src: i32 = ptr_read_i32(srcp);
+                let g: i32 = ptr_read_i32((ptr_to_addr(old_gens) + i * 4) as u64);
+                let s: i64 = ptr_read_i64((ptr_to_addr(old_sizes) + i * 8) as u64);
+                let src: i32 = ptr_read_i32((ptr_to_addr(old_sources) + i * 4) as u64);
 
                 let idx: i64 = ht_find_insert(a);
                 ht_write_addr(idx, a);

@@ -132,16 +132,7 @@ impl ErrorReporter {
             output.push_str("error");
         }
 
-        // Add error code if present
-        match &error.code {
-            &Option.Some(ref code) => {
-                output.push('[');
-                output.push_str(code.as_str());
-                output.push(']');
-            }
-            &Option.None => {}
-        }
-
+        append_error_code(&mut output, error);
         output.push_str(": ");
         output.push_str(error.message.as_str());
         output.push('\n');
@@ -295,21 +286,28 @@ impl ErrorReporter {
 // Simple Error Formatting (without source context)
 // ============================================================
 
+fn append_error_code(output: &mut String, error: &error.CompileError) {
+    match &error.code {
+        &Option.Some(ref code) => {
+            if error.span.is_none() && code.as_str() == "E0221" {
+                // Keep the existing spanless `error: E0221: ...` text.
+                output.push_str(": ");
+                output.push_str(code.as_str());
+            } else {
+                output.push('[');
+                output.push_str(code.as_str());
+                output.push(']');
+            }
+        }
+        &Option.None => {}
+    }
+}
+
 /// Formats an error without source context.
 pub fn format_error_simple(error: &error.CompileError) -> String {
     let mut output = String.new();
     output.push_str("error");
-
-    // Add error code if present
-    match &error.code {
-        &Option.Some(ref code) => {
-            output.push('[');
-            output.push_str(code.as_str());
-            output.push(']');
-        }
-        &Option.None => {}
-    }
-
+    append_error_code(&mut output, error);
     output.push_str(": ");
     output.push_str(error.message.as_str());
 

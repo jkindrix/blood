@@ -1,0 +1,15 @@
+// COMPILE_FAIL: E0201
+// EXPECT: expected `(i32, bool)`
+// EXPECT: found `(i32, i32)`
+// The second call must resolve T again, not reuse the first call's bool.
+
+fn point<T>(x: i32, y: T) -> (i32, T) {
+    (x, y)
+}
+
+fn main() -> i32 {
+    let mut points: Vec<(i32, bool)> = Vec.new();
+    points.push(point(10, true));
+    points.push(point(30, 42i32));
+    0
+}

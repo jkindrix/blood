@@ -1,0 +1,17 @@
+// COMPILE_FAIL: imported fixture, not a standalone executable
+struct Counter { n: i32 }
+
+fn read(c: &Counter) -> i32 { c.n }
+
+fn advance(c: &mut Counter) -> i32 {
+    let before = read(&*c);
+    c.n += before;
+    read(&*c)
+}
+
+pub fn run() -> i32 {
+    let mut c = Counter { n: 21 };
+    let after = advance(&mut c);
+    if after != c.n { return -1; }
+    after
+}

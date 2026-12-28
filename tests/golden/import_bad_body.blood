@@ -1,0 +1,14 @@
+// COMPILE_FAIL: imported fixture, not a standalone executable
+fn needs_number(x: i32) -> i32 { x }
+
+fn unused() -> i32 {
+    needs_number(false)
+}
+
+pub fn wrong_return() -> bool { 42i32 }
+
+enum State { Ready, Waiting }
+
+fn incomplete(s: State) -> i32 {
+    match s { State.Ready => 1 }
+}

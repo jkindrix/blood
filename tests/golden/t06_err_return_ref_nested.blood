@@ -1,0 +1,8 @@
+// COMPILE_FAIL: E0503
+// EXPECT: error[E0503]: cannot return reference to local variable
+// EXPECT: t06_err_return_ref_nested.blood:6:
+fn nested(p: &i32) -> &i32 {
+    let x: i32 = 7;
+    (p, { return &x; }).0
+}
+fn main() -> i32 { 0 }

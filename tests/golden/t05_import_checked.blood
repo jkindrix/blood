@@ -1,0 +1,8 @@
+// EXPECT: 42
+// A shared reborrow in an imported body must still see mutations.
+mod import_checked;
+
+fn main() -> i32 {
+    println_int(import_checked.run());
+    0
+}

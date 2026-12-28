@@ -115,7 +115,7 @@ pub fn rt_vec_push(v: *mut u8, elem: *mut u8, elem_size: i64) {
     vec_ensure_cap(v, len + 1, elem_size);
     let dst: i64 = get_data(v) + len * elem_size;
     @unsafe {
-        libc.sys_memmove(alloc.addr_to_ptr(dst), elem, elem_size as u64);
+        libc.sys_memmove(alloc.addr_to_ptr(dst), elem as *const u8, elem_size as u64);
     }
     set_len(v, len + 1);
 }
@@ -303,7 +303,7 @@ pub fn rt_vec_insert(v: *mut u8, idx: i64, elem: *mut u8, elem_size: i64) {
     }
     // Copy elem into the gap.
     @unsafe {
-        libc.sys_memmove(alloc.addr_to_ptr(dst), elem, elem_size as u64);
+        libc.sys_memmove(alloc.addr_to_ptr(dst), elem as *const u8, elem_size as u64);
     }
     set_len(v, len + 1);
 }

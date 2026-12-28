@@ -319,8 +319,9 @@ pub fn report_type_mismatch(
     found: type_intern.TyId,
     span: common.Span,
 ) {
-    let expected_str = format_ty_for_error(checker, expected);
-    let found_str = format_ty_for_error(checker, found);
+    let shared = &*checker;
+    let expected_str = format_ty_for_error(shared, expected);
+    let found_str = format_ty_for_error(shared, found);
 
     let mut expected_note = common.make_string("expected `");
     expected_note.push_str(expected_str.as_str());
@@ -666,9 +667,11 @@ fn is_never_type_id(ty: type_intern.TyId) -> bool {
 /// Strips reference wrappers from a TyId for auto-dereference.
 pub fn strip_refs_id(ty: type_intern.TyId) -> type_intern.TyId {
     let interner = type_intern.type_interner();
-    let kind = interner.get(ty);
+    // get_copy: the recursive call may intern, which reallocates the
+    // interner Vec; a get() borrow would go stale across the recursion.
+    let kind = interner.get_copy(ty);
     match kind {
-        &type_intern.InternedTypeKind.Ref { inner, mutable: _ } => {
+        type_intern.InternedTypeKind.Ref { inner, mutable: _ } => {
             strip_refs_id(type_intern.TyId.new(inner.index))
         }
         _ => ty,
@@ -681,9 +684,10 @@ pub fn strip_refs_id(ty: type_intern.TyId) -> type_intern.TyId {
 /// not on the type structure being accessed.
 fn strip_ownership_id(ty: type_intern.TyId) -> type_intern.TyId {
     let interner = type_intern.type_interner();
-    let kind = interner.get(ty);
+    // get_copy: the recursive call may intern; see strip_refs_id.
+    let kind = interner.get_copy(ty);
     match kind {
-        &type_intern.InternedTypeKind.Ownership { qualifier: _, inner } => {
+        type_intern.InternedTypeKind.Ownership { qualifier: _, inner } => {
             strip_ownership_id(inner)
         }
         _ => ty,
@@ -719,8 +723,9 @@ fn is_float_type_id(checker: &typeck.TypeChecker, ty: type_intern.TyId) -> bool 
     // Unification may leave a variable that did not itself come from a float
     // literal as the representative, so compare each float literal's resolved
     // representative (the same test numeric defaulting uses).
-    match type_intern.type_interner().get(ty) {
-        &type_intern.InternedTypeKind.Infer(_) => {
+    // get_copy: the arm calls mk_infer, which may grow the interner Vec.
+    match type_intern.type_interner().get_copy(ty) {
+        type_intern.InternedTypeKind.Infer(_) => {
             for i in 0usize..checker.float_infer_ids.len() {
                 let lit_var = type_intern.type_interner().mk_infer(hir_def.TyVarId.new(checker.float_infer_ids[i]));
                 if checker.resolve(lit_var).index == ty.index {
@@ -737,7 +742,7 @@ fn is_float_type_id(checker: &typeck.TypeChecker, ty: type_intern.TyId) -> bool 
 /// which have no bitwise representation in Blood. Returns the resolved type.
 fn reject_float_bitwise_operand(checker: &mut typeck.TypeChecker, left_ty: type_intern.TyId, op: &str, span: common.Span) -> type_intern.TyId {
     let resolved = checker.resolve(left_ty);
-    if is_float_type_id(checker, resolved) {
+    if is_float_type_id(&*checker, resolved) {
         let mut note = common.make_string("operator '");
         note.push_str(op);
         note.push_str("' cannot be applied to a floating-point type; convert to an integer first");
@@ -1109,6 +1114,41 @@ fn is_literal_zero(expr: &hir_expr.Expr) -> bool {
     }
 }
 
+/// Preserve the established warning only for concrete unsigned shifts in
+/// imports. Do not classify errors by their diagnostic text or note count:
+/// assignment type errors also arrive without expected/found notes.
+fn unsigned_width(ty: type_intern.TyId) -> u32 {
+    match type_intern.type_interner().get(ty) {
+        &type_intern.InternedTypeKind.Primitive(prim) => {
+            match prim {
+                hir_ty.PrimitiveTy.U8 => 8,
+                hir_ty.PrimitiveTy.U16 => 16,
+                hir_ty.PrimitiveTy.U32 => 32,
+                hir_ty.PrimitiveTy.U64 => 64,
+                hir_ty.PrimitiveTy.U128 => 128,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn unify_shift(checker: &mut typeck.TypeChecker, left: type_intern.TyId, right: type_intern.TyId, span: common.Span) {
+    if checker.checking_external_body && checker.current_module_index != 0 {
+        let lhs = checker.resolve(left);
+        let rhs = checker.resolve(right);
+        let count_width = unsigned_width(rhs);
+        if count_width > 0 && count_width < unsigned_width(lhs) {
+            let mut err = typeck_types.TypeError.new(typeck_types.TypeErrorKind.TypeMismatch, span);
+            err.module_index = checker.current_module_index;
+            err.notes.push(typeck_types.TypeNote.new(common.make_string("use the same unsigned integer type for both shift operands")));
+            checker.import_shift_warnings.push(err);
+            return;
+        }
+    }
+    checker.unify(left, right, span);
+}
+
 fn infer_binary(
     checker: &mut typeck.TypeChecker,
     bin_op: common.BinOp,
@@ -1122,6 +1162,8 @@ fn infer_binary(
     // Unify operand types for most operators (except pipe, which has different semantics)
     match bin_op {
         common.BinOp.Pipe => {}
+        common.BinOp.Shl => { unify_shift(checker, left_ty, right_ty, span); }
+        common.BinOp.Shr => { unify_shift(checker, left_ty, right_ty, span); }
         _ => { checker.unify(left_ty, right_ty, span); }
     }
 
@@ -1635,16 +1677,21 @@ fn infer_method_call(
     // receiver_var resolves to the concrete type and the correct impl
     // method is selected.
     let interner = type_intern.type_interner();
-    match interner.get(resolved_receiver) {
-        &type_intern.InternedTypeKind.Infer(var_id) => {
+    // get_copy: the arms below infer args and call fresh_infer, which grow
+    // the interner Vec; a get() borrow would go stale across them.
+    match interner.get_copy(resolved_receiver) {
+        type_intern.InternedTypeKind.Infer(var_id) => {
+            // Recursive inference and fresh_infer may grow the interner.
+            // Copy the key before either can invalidate this element view.
+            let receiver_var = var_id.index;
             for i in 0usize..args.len() {
                 infer_expr(checker, &args[i]);
             }
             let return_ty = checker.fresh_infer();
             // Extract the TyVarId index from the fresh infer
-            let return_var = match type_intern.type_interner().get(return_ty) {
-                &type_intern.InternedTypeKind.Infer(ret_var) => ret_var.index,
-                _ => 0,
+            let return_var = match type_intern.type_interner().infer_var(return_ty) {
+                Option.Some(ret_var) => ret_var.index,
+                Option.None => panic("fresh_infer did not return an inference variable"),
             };
 
             // Bind return type from trait bounds on this type parameter.
@@ -1666,10 +1713,13 @@ fn infer_method_call(
                                                 if trait_info.methods[mi].name.index == method.symbol.index {
                                                     let ret_ty = trait_info.methods[mi].return_ty;
                                                     let ret_interner = type_intern.type_interner();
-                                                    let is_self_ref = match ret_interner.get(ret_ty) {
-                                                        &type_intern.InternedTypeKind.Infer(_) => true,
-                                                        &type_intern.InternedTypeKind.Param(_) => true,
-                                                        &type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
+                                                    // get_copy: unify() below may grow the
+                                                    // interner Vec; a get() borrow is
+                                                    // unsafe to read after that call.
+                                                    let is_self_ref = match ret_interner.get_copy(ret_ty) {
+                                                        type_intern.InternedTypeKind.Infer(_) => true,
+                                                        type_intern.InternedTypeKind.Param(_) => true,
+                                                        type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
                                                         _ => false,
                                                     };
                                                     if !is_self_ref {
@@ -1689,18 +1739,19 @@ fn infer_method_call(
                 Option.None => {}
             }
 
-            checker.record_pending_method_call(method.span.start, var_id.index, method.symbol, common.make_string(""), return_var);
+            checker.record_pending_method_call(method.span.start, receiver_var, method.symbol, common.make_string(""), return_var);
             return return_ty;
         }
-        &type_intern.InternedTypeKind.Param(param_var_id) => {
+        type_intern.InternedTypeKind.Param(param_var_id) => {
+            let receiver_var = param_var_id.index;
             // Generic-impl-body case: defer resolution to the mono pass.
             for i in 0usize..args.len() {
                 infer_expr(checker, &args[i]);
             }
             let return_ty = checker.fresh_infer();
-            let return_var = match type_intern.type_interner().get(return_ty) {
-                &type_intern.InternedTypeKind.Infer(ret_var) => ret_var.index,
-                _ => 0,
+            let return_var = match type_intern.type_interner().infer_var(return_ty) {
+                Option.Some(ret_var) => ret_var.index,
+                Option.None => panic("fresh_infer did not return an inference variable"),
             };
 
             // Bind return type from trait bounds on this type parameter.
@@ -1720,10 +1771,13 @@ fn infer_method_call(
                                                 if trait_info.methods[mi].name.index == method.symbol.index {
                                                     let ret_ty = trait_info.methods[mi].return_ty;
                                                     let ret_interner = type_intern.type_interner();
-                                                    let is_self_ref = match ret_interner.get(ret_ty) {
-                                                        &type_intern.InternedTypeKind.Infer(_) => true,
-                                                        &type_intern.InternedTypeKind.Param(_) => true,
-                                                        &type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
+                                                    // get_copy: unify() below may grow the
+                                                    // interner Vec; a get() borrow is
+                                                    // unsafe to read after that call.
+                                                    let is_self_ref = match ret_interner.get_copy(ret_ty) {
+                                                        type_intern.InternedTypeKind.Infer(_) => true,
+                                                        type_intern.InternedTypeKind.Param(_) => true,
+                                                        type_intern.InternedTypeKind.Adt { def_id: adt_did, args: _ } => adt_did.index == trait_did,
                                                         _ => false,
                                                     };
                                                     if !is_self_ref {
@@ -1743,7 +1797,7 @@ fn infer_method_call(
                 Option.None => {}
             }
 
-            checker.record_pending_method_call(method.span.start, param_var_id.index, method.symbol, common.make_string(""), return_var);
+            checker.record_pending_method_call(method.span.start, receiver_var, method.symbol, common.make_string(""), return_var);
             return return_ty;
         }
         _ => {}
@@ -1954,7 +2008,7 @@ fn infer_method_call(
             } else {
                 // Method not found - report error with type context
                 let mut note = common.make_string("no method found on type `");
-                let recv_name = format_ty_for_error(checker, resolved_receiver);
+                let recv_name = format_ty_for_error(&*checker, resolved_receiver);
                 note.push_str(recv_name.as_str());
                 note.push('`');
                 checker.error_with_note(typeck.TypeErrorKind.NoSuchMethod, span, note);
@@ -2159,7 +2213,7 @@ fn enforce_eq_operand_partial_eq(
             );
             if !checker.type_implements_trait(resolved, &eq_tref) {
                 let mut note = common.make_string("type `");
-                let ty_str = format_ty_for_error(checker, resolved);
+                let ty_str = format_ty_for_error(&*checker, resolved);
                 note.push_str(ty_str.as_str());
                 note.push_str("` does not implement `PartialEq`; add `#[derive(PartialEq)]` to the type or write `impl PartialEq for <T> { fn eq(self: &Self, other: &Self) -> bool { ... } }`");
                 checker.error_with_note(
@@ -2298,7 +2352,7 @@ fn infer_field(
                         }
                         Option.None => {
                             let mut note = common.make_string("no field with this name on type `");
-                            let type_name = format_ty_for_error(checker, resolved_base);
+                            let type_name = format_ty_for_error(&*checker, resolved_base);
                             note.push_str(type_name.as_str());
                             note.push('`');
                             checker.error_with_note(typeck.TypeErrorKind.NoSuchField, span, note);
@@ -2782,7 +2836,12 @@ fn infer_cast(
     // BinaryOp results too eagerly silently miscompiles const-generic bodies.
     let expr_is_bindable_source = match &expr.kind {
         &hir_expr.ExprKind.Literal(_) => true,
-        &hir_expr.ExprKind.Local(_) => true,
+        // Unlike a literal-backed local, `x` in `return(x) { x as U }`
+        // gets its type from the handled expression, not the cast target.
+        &hir_expr.ExprKind.Local(_) => match &checker.current_handler_input {
+            &Option.Some(input) => checker.resolve(input).index != resolved_src.index,
+            &Option.None => true,
+        },
         _ => false,
     };
     if expr_is_bindable_source {
@@ -3048,6 +3107,17 @@ fn check_dyn_trait_object_safety(
             }
         }
         &Option.None => {}
+    }
+}
+
+/// A use of a handler may constrain an unsuffixed literal's width only.
+pub fn handler_literal_fits(ty: type_intern.TyId, float: bool) -> bool {
+    match type_intern.type_interner().get(ty) {
+        &type_intern.InternedTypeKind.Primitive(prim) => {
+            let is_float = ty.index == type_intern.CommonTypes.f32_ty().index || ty.index == type_intern.CommonTypes.f64_ty().index;
+            is_numeric_primitive(prim) && float == is_float
+        }
+        _ => false,
     }
 }
 
@@ -3827,7 +3897,7 @@ fn infer_closure(
         }
     }
     let mut has_linear_capture: bool = false;
-    check_linear_captures_in_expr(checker, body, &param_local_ids, &mut has_linear_capture);
+    check_linear_captures_in_expr(&*checker, body, &param_local_ids, &mut has_linear_capture);
 
     // Return closure type (captures environment unlike plain Fn)
     let interner = type_intern.type_interner();
@@ -3956,7 +4026,7 @@ fn infer_with_handle(
     let resolved_handler = checker.resolve(handler_ty);
     let mut is_deep = false;
     let mut pushed_effect: bool = false;
-    let mut has_transforming_return = false;
+    let mut return_sig: Option<u32> = Option.None;
     match type_intern.get_adt_def_id(resolved_handler) {
         Option.Some(def_id) => {
             match checker.handler_kind_hash.get(def_id.index as u64) {
@@ -3967,10 +4037,7 @@ fn infer_with_handle(
                 }
                 Option.None => {}
             }
-            match checker.handler_transforming_return_hash.get(def_id.index as u64) {
-                Option.Some(_) => { has_transforming_return = true; }
-                Option.None => {}
-            }
+            return_sig = checker.handler_return_hash.get(def_id.index as u64);
             // Push handled effect onto available_effects for effect-row dispatch
             match checker.handler_effect_hash.get(def_id.index as u64) {
                 Option.Some(effect_def_id) => {
@@ -4010,13 +4077,30 @@ fn infer_with_handle(
         checker.available_effect_type_args.pop();
     }
 
-    // When the handler has a transforming return clause (state fields + return clause),
-    // the expression type is determined by the return clause, not the body.
-    // Return a fresh inference variable so the binding context determines the type.
-    if has_transforming_return {
-        checker.fresh_infer()
-    } else {
-        body_ty
+    // T-Handle: e : T and return : T -> U imply with h handle e : U.
+    // A single compiled clause cannot accept incompatible instantiations.
+    match return_sig {
+        Option.Some(idx) => {
+            let si = idx as usize;
+            match &checker.handler_returns[si].input {
+                &Option.Some(param) => {
+                    // A final `perform ...;` has no value after resumption.
+                    // Its statement type is !, which cannot be an LLVM argument.
+                    let input = if body_ty.index == type_intern.CommonTypes.never().index {
+                        type_intern.CommonTypes.unit()
+                    } else {
+                        body_ty
+                    };
+                    if !checker.try_unify(input, param, span) {
+                        report_type_mismatch(checker, param, input, span);
+                    }
+                }
+                &Option.None => {} // direct state projection
+            }
+            checker.queue_handler_numbers(si);
+            checker.resolve(checker.handler_returns[si].output)
+        }
+        Option.None => body_ty, // implicit or explicit identity
     }
 }
 

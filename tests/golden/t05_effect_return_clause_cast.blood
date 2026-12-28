@@ -1,0 +1,16 @@
+// Do not infer the type of the handled value from a cast's target.
+// EXPECT: 1
+
+effect Read { op read() -> i32; }
+
+fn main() -> i32 {
+    let result: i64 = with Widen {} handle { perform Read.read() };
+    if result != -3i64 { return 1; }
+    println_int(1);
+    0
+}
+
+deep handler Widen for Read {
+    return(x) { x as i64 }
+    op read() { resume(-3) }
+}

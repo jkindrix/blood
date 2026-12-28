@@ -275,7 +275,7 @@ pub fn generate_module_with_items(
     // Populate Frozen<T> layout descriptors before emit (GAP-2 A1 Phase 2
     // deep-freeze metadata: walks inner-type fields into { offset, kind,
     // inner_layout, elem_size } entries). Idempotent.
-    populate_all_layouts(ctx);
+    populate_all_layouts(&mut ctx);
     ctx.emit_layout_descriptors();
     output.push_str(ctx.output.as_str());
 
@@ -330,6 +330,7 @@ pub fn generate_function_with_ctx(
     ctx.clear_locals();
     ctx.output = String.new();
     // Set up DWARF debug info for this function (source file + line)
+    ctx.in_external_unit = module_index != 0;
     ctx.setup_debug_function(fn_name, body.span.line, module_index, module_count);
     ctx.begin_function(common.make_string(fn_name));
 
@@ -1276,7 +1277,7 @@ fn classify_field_to_entry(
             // otherwise skip so the descriptor stays zero-entry for primitive ADTs.
             match ctx.lookup_struct(def_id.index) {
                 Option.Some(_) => {
-                    if ty_has_heap_owning_parts(ctx, field_ty_id_idx) {
+                    if ty_has_heap_owning_parts(&*ctx, field_ty_id_idx) {
                         let inner_label = ctx.add_layout_descriptor(field_ty_id_idx);
                         populate_layout_entries(ctx, field_ty_id_idx);
                         return Option.Some(codegen_ctx.LayoutEntry {
@@ -1417,7 +1418,7 @@ fn maybe_layout_label_for_heap_owning(
     ctx: &mut codegen_ctx.CodegenCtx,
     ty_id_idx: u32,
 ) -> String {
-    if !ty_has_heap_owning_parts(ctx, ty_id_idx) {
+    if !ty_has_heap_owning_parts(&*ctx, ty_id_idx) {
         return String.new();
     }
     let lbl = ctx.add_layout_descriptor(ty_id_idx);

@@ -1,0 +1,17 @@
+// Test: args_join includes argv[0], with one space between arguments.
+// Also run with e.g. 'two words' '' 'last' to exercise empty arguments.
+// EXPECT: args join ok
+fn main() -> i32 {
+    let count = args_count();
+    if count < 1 { return 1; }
+    let mut expected = String.from(args_get(0));
+    for i in 1i32..count {
+        expected.push_str(" ");
+        expected.push_str(args_get(i));
+    }
+    let joined = args_join();
+    if joined != expected.as_str() { return 2; }
+    if joined != args_join() { return 3; }
+    println_str("args join ok");
+    0
+}

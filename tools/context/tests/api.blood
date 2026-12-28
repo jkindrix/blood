@@ -1,0 +1,38 @@
+module demo.api;
+
+/* pub fn ghost() { /* } */ } */
+pub mod nested {
+    /// Map "items" with a callback (λ).
+    /// One \ two.
+    #[inline]
+    pub(crate) fn map<T, E, const N: usize>(
+        xs: [T; N], f: fn(T) -> Vec<Vec<T>> / {Read}
+    ) -> Result<Vec<T>, E> / {IO, State<Vec<T>> | e}
+    where T: Clone {
+        let text = "\" } pub fn ghost() {";
+        let raw_text = r##" } "# fn ghost() { "##;
+        let c = '}';
+        // fn ghost() {}
+        if true { panic!("must not execute"); }
+    }
+}
+
+pub trait Reader<T> {
+    /// Fetch one.
+    fn read(&self) -> T / pure;
+}
+
+pub struct Buffer<T> { value: T }
+impl<T> Reader<T> for Buffer<T> {
+    fn read(&self) -> T / pure { self.value }
+}
+
+effect Log {
+    op write(msg: &str) -> ();
+}
+deep handler Sink for Log / {IO} {
+    op write(msg) { resume(()) }
+}
+
+fn map(x: i32) -> i32 { x }
+mod external;

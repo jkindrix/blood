@@ -55,6 +55,71 @@ pub fn stmt_t_count_assign() -> u64 { @unsafe { STMT_T_COUNT_ASSIGN } }
 // Statement Codegen
 // ============================================================
 
+fn small_return_int(ty: &str) -> bool {
+    strs_equal(ty, "i1") || strs_equal(ty, "i8") || strs_equal(ty, "i16") || strs_equal(ty, "i32")
+}
+
+/// The wrapper takes one i64. Only integer operands support sext; transport
+/// floats and small aggregates as raw bits, just like the wrapper itself.
+fn pack_return_argument(ctx: &mut codegen_ctx.CodegenCtx, val: &str, ty: &str) -> String {
+    if strs_equal(ty, "i64") { return common.make_string(val); }
+    if is_void_or_empty_type(ty) { return common.make_string("0"); }
+    let packed = ctx.fresh_temp_cg();
+    if small_return_int(ty) || strs_equal(ty, "ptr") || strs_equal(ty, "double") {
+        ctx.write_indent();
+        ctx.write_cgname(&packed);
+        if strs_equal(ty, "ptr") {
+            ctx.write(" = ptrtoint ");
+        } else if strs_equal(ty, "double") {
+            ctx.write(" = bitcast ");
+        } else {
+            ctx.write(" = sext ");
+        }
+        ctx.write(ty);
+        ctx.write(" ");
+        ctx.write(val);
+        ctx.write(" to i64\n");
+    } else {
+        let slot = ctx.fresh_temp_cg();
+        ctx.defer_entry_alloca_cg(&slot, "i64");
+        ctx.emit_store_str_cg("i64", "0", &slot);
+        ctx.emit_store_str_cg(ty, val, &slot);
+        ctx.emit_load_cg2(&packed, "i64", &slot);
+    }
+    cgname_to_string(&packed)
+}
+
+/// Both a normal return and an abort deliver the same result type U.
+fn store_return_result(ctx: &mut codegen_ctx.CodegenCtx, val: &codegen_ctx.CgName, ty: &str, dest: &str) {
+    if is_void_or_empty_type(ty) { return; }
+    if strs_equal(ty, "i64") {
+        ctx.emit_store_cg(ty, val, dest);
+        return;
+    }
+    let result = ctx.fresh_temp_cg();
+    if small_return_int(ty) || strs_equal(ty, "ptr") || strs_equal(ty, "double") {
+        ctx.write_indent();
+        ctx.write_cgname(&result);
+        if strs_equal(ty, "ptr") {
+            ctx.write(" = inttoptr i64 ");
+        } else if strs_equal(ty, "double") {
+            ctx.write(" = bitcast i64 ");
+        } else {
+            ctx.write(" = trunc i64 ");
+        }
+        ctx.write_cgname(val);
+        ctx.write(" to ");
+        ctx.write(ty);
+        ctx.write("\n");
+    } else {
+        let slot = ctx.fresh_temp_cg();
+        ctx.defer_entry_alloca_cg(&slot, "i64");
+        ctx.emit_store_cg2("i64", val, &slot);
+        ctx.emit_load_cg2(&result, ty, &slot);
+    }
+    ctx.emit_store_cg(ty, &result, dest);
+}
+
 /// Generates LLVM IR for a statement.
 pub fn emit_statement(
     ctx: &mut codegen_ctx.CodegenCtx,
@@ -369,8 +434,9 @@ pub fn emit_statement(
                     }
                 }
 
-                // Save state shadow alloca name for CallReturnClause to use
-                ctx.set_handler_state_shadow(handler_id.index, cgname_to_string(&shadow));
+                // Each with-handle allocates a distinct MIR state local. Blocks
+                // need not emit in execution order, even for the same handler.
+                ctx.set_handler_state_shadow(state_place.local.index, cgname_to_string(&shadow));
                 cgname_to_string(&shadow)
             } else {
                 cgname_to_string(&state_void_ptr)
@@ -1319,21 +1385,19 @@ pub fn emit_statement(
             // Call the return clause wrapper: handler{N}_return(i64 body_result, ptr state) -> i64
             let (result_val, result_ty) = codegen_expr.emit_operand_typed(ctx, body_result);
             codegen_size.reject_wide_continuation_value(ctx, result_ty.as_str(), "the value passed to this handler's `return` clause");
-            let return_clause_dest_ty = ctx.get_local_type(destination.local);
-            codegen_size.reject_wide_continuation_value(ctx, return_clause_dest_ty.as_str(), "the result of this handler's `return` clause");
+            let dest_ty = codegen_place.resolve_place_elem_type(ctx, destination);
+            codegen_size.reject_wide_continuation_value(ctx, dest_ty.as_str(), "the result of this handler's `return` clause");
+            if ctx.has_fatal_codegen_error { return; }
             // Use the state shadow alloca (set during PushHandler) instead of state_place.
             // Handler ops mutate through the shadow pointer, so it has the correct state.
-            let state_ptr = match ctx.get_handler_state_shadow(handler_id.index) {
+            let state_ptr = match ctx.get_handler_state_shadow(state_place.local.index) {
                 Option.Some(shadow) => shadow.clone(),
                 Option.None => {
                     let addr = codegen_place.emit_place_addr(ctx, state_place);
                     cgname_to_string(&addr)
                 }
             };
-            let dest_ptr = {
-                let addr = codegen_place.emit_place_addr(ctx, destination);
-                cgname_to_string(&addr)
-            };
+            let dest_ptr = codegen_place.emit_place_data_ptr(ctx, destination);
 
             // Widen body result to i64. For mprompt-dispatched handlers
             // (sub-task 3d) the Blood with-handle result is mp_prompt_enter's
@@ -1354,29 +1418,8 @@ pub fn emit_statement(
                 ctx.write_string(&abort_alloca_str);
                 ctx.write(", align 8\n");
                 cgname_to_string(&loaded)
-            } else if strs_equal(result_ty.as_str(), "i64") {
-                result_val.clone()
-            } else if strs_equal(result_ty.as_str(), "{}") || strs_equal(result_ty.as_str(), "void") {
-                // Unit type is zero-sized — pass i64 0 to the return clause
-                common.make_string("0")
-            } else if strs_equal(result_ty.as_str(), "ptr") {
-                let tmp = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&tmp);
-                ctx.write(" = ptrtoint ptr ");
-                ctx.write_string(&result_val);
-                ctx.write(" to i64\n");
-                cgname_to_string(&tmp)
             } else {
-                let tmp = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&tmp);
-                ctx.write(" = sext ");
-                ctx.write_string(&result_ty);
-                ctx.write(" ");
-                ctx.write_string(&result_val);
-                ctx.write(" to i64\n");
-                cgname_to_string(&tmp)
+                pack_return_argument(ctx, result_val.as_str(), result_ty.as_str())
             };
 
             // Build return clause function name: handler{N}_return
@@ -1397,31 +1440,7 @@ pub fn emit_statement(
             ctx.write_string(&state_ptr);
             ctx.write(")\n");
 
-            // Narrow return clause result to destination type
-            let dest_ty = ctx.get_local_type(destination.local);
-            if strs_equal(dest_ty.as_str(), "i64") {
-                ctx.emit_store_cg("i64", &ret_val, dest_ptr.as_str());
-            } else if strs_equal(dest_ty.as_str(), "{}") || strs_equal(dest_ty.as_str(), "void") {
-                // Unit destination — nothing to store (zero-sized)
-            } else if strs_equal(dest_ty.as_str(), "ptr") {
-                let narrowed = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&narrowed);
-                ctx.write(" = inttoptr i64 ");
-                ctx.write_cgname(&ret_val);
-                ctx.write(" to ptr\n");
-                ctx.emit_store_cg("ptr", &narrowed, dest_ptr.as_str());
-            } else {
-                let narrowed = ctx.fresh_temp_cg();
-                ctx.write_indent();
-                ctx.write_cgname(&narrowed);
-                ctx.write(" = trunc i64 ");
-                ctx.write_cgname(&ret_val);
-                ctx.write(" to ");
-                ctx.write_string(&dest_ty);
-                ctx.write("\n");
-                ctx.emit_store_cg(dest_ty.as_str(), &narrowed, dest_ptr.as_str());
-            }
+            store_return_result(ctx, &ret_val, dest_ty.as_str(), dest_ptr.as_str());
 
             // Wire abort path if handler had an abort target.
             // Structure:
@@ -1450,29 +1469,7 @@ pub fn emit_statement(
                 ctx.write_string(&abort_alloca_str);
                 ctx.write(", align 8\n");
 
-                if strs_equal(dest_ty.as_str(), "i64") {
-                    ctx.emit_store_cg("i64", &abort_loaded, dest_ptr.as_str());
-                } else if strs_equal(dest_ty.as_str(), "{}") {
-                    // Unit destination — nothing to store
-                } else if strs_equal(dest_ty.as_str(), "ptr") {
-                    let abort_narrowed = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&abort_narrowed);
-                    ctx.write(" = inttoptr i64 ");
-                    ctx.write_cgname(&abort_loaded);
-                    ctx.write(" to ptr\n");
-                    ctx.emit_store_cg("ptr", &abort_narrowed, dest_ptr.as_str());
-                } else {
-                    let abort_narrowed = ctx.fresh_temp_cg();
-                    ctx.write_indent();
-                    ctx.write_cgname(&abort_narrowed);
-                    ctx.write(" = trunc i64 ");
-                    ctx.write_cgname(&abort_loaded);
-                    ctx.write(" to ");
-                    ctx.write_string(&dest_ty);
-                    ctx.write("\n");
-                    ctx.emit_store_cg(dest_ty.as_str(), &abort_narrowed, dest_ptr.as_str());
-                }
+                store_return_result(ctx, &abort_loaded, dest_ty.as_str(), dest_ptr.as_str());
 
                 ctx.write_indent();
                 ctx.write("br label %");
@@ -1492,7 +1489,7 @@ pub fn emit_statement(
             ref state_place,
         } => {
             // Call the finally clause wrapper: handler{N}_finally(ptr state) -> void
-            let state_ptr = match ctx.get_handler_state_shadow(handler_id.index) {
+            let state_ptr = match ctx.get_handler_state_shadow(state_place.local.index) {
                 Option.Some(shadow) => shadow.clone(),
                 Option.None => {
                     let addr = codegen_place.emit_place_addr(ctx, state_place);
@@ -2717,6 +2714,14 @@ pub fn emit_arg_stores(
     ctx: &mut codegen_ctx.CodegenCtx,
     body: &mir_body.MirBody,
 ) {
+    // A stateful return clause reuses the named handler body ABI without
+    // an effect operation. Its physical return type is always i64, so check
+    // the actual MIR return place before widening, even for discarded values.
+    if ctx.handler_op_state_field_count > 0 && ctx.is_handler_op_body(body.def_id.index)
+        && ctx.handler_op_body_effect(body.def_id.index).is_none() {
+        let ty = codegen_size.type_to_llvm_with_ctx_id(ctx, body.locals[0].ty);
+        codegen_size.reject_wide_continuation_value(ctx, ty.as_str(), "the result of this handler's `return` clause");
+    }
     ctx.indent();
     let mut i: usize = 1;
     let mut arg_idx: usize = 0;

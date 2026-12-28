@@ -288,6 +288,12 @@ pub struct CodegenCtx {
     write_buffer: String,
     /// Output file path for streaming codegen.
     output_path: String,
+    /// Set on any short or failed write; never pass incomplete IR to the linker.
+    pub write_failed: bool,
+    /// An external closure references a body that has no cross-unit declaration.
+    pub needs_monolith: bool,
+    /// Only the root unit owns compiler-generated function wrappers.
+    pub in_external_unit: bool,
     /// Whether to emit MIR annotations as comments in LLVM IR.
     pub trace_codegen: bool,
     /// Whether to route dyn Trait dispatch through VFT content-hash lookup.
@@ -765,6 +771,9 @@ impl CodegenCtx {
             fn_temp_region: 0 as u64,
             write_buffer: String.new(),
             output_path: String.new(),
+            write_failed: false,
+            needs_monolith: false,
+            in_external_unit: false,
             trace_codegen: false,
             vft_dispatch: false,
             call_remaps: Vec.new(),
@@ -895,6 +904,9 @@ impl CodegenCtx {
             fn_temp_region: 0 as u64,
             write_buffer: String.new(),
             output_path: String.new(),
+            write_failed: false,
+            needs_monolith: false,
+            in_external_unit: false,
             trace_codegen: false,
             vft_dispatch: false,
             call_remaps: Vec.new(),
@@ -1062,6 +1074,7 @@ impl CodegenCtx {
     /// The wrapper has signature (ptr %env, params...) -> ret and
     /// forwards to the original function ignoring the env parameter.
     pub fn get_or_create_fn_wrapper(self: &mut CodegenCtx, def_id: u32) -> Option<String> {
+        if self.in_external_unit { self.needs_monolith = true; }
         // Check cache first
         match self.fn_ptr_wrapper_hash.get(def_id as u64) {
             Option.Some(idx) => {
@@ -2130,7 +2143,9 @@ impl CodegenCtx {
     /// Flushes the write buffer to the output file.
     pub fn flush_write_buffer(self: &mut CodegenCtx) {
         if self.write_buffer.len() > 0 {
-            file_append_string(self.output_path.as_str(), self.write_buffer.as_str());
+            if !file_append_string(self.output_path.as_str(), self.write_buffer.as_str()) {
+                self.write_failed = true;
+            }
             self.write_buffer = String.new();
         }
     }
@@ -3421,6 +3436,9 @@ impl CodegenCtx {
             fn_temp_region: 0 as u64,
             write_buffer: String.new(),
             output_path: String.new(),
+            write_failed: false,
+            needs_monolith: false,
+            in_external_unit: false,
             trace_codegen: self.trace_codegen,
             vft_dispatch: self.vft_dispatch,
             call_remaps: Vec.new(),

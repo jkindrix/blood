@@ -1,0 +1,103 @@
+fn number(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    if bytes.len() == 0 || bytes.len() > 9 || bytes[0] == 48 { return 0; }
+    let mut n: i64 = 0;
+    for i in 0usize..bytes.len() {
+        let b: u8 = bytes[i];
+        if b < 48 || b > 57 { return 0; }
+        n = n * 10 + (b as i64 - 48);
+    }
+    n
+}
+
+fn sort_windows(values: &mut [i64; 1024], count: i64, seed: i64) -> i32 {
+    let mut remaining = count;
+    let mut state = seed;
+    let mut sum: i64 = 0;
+    let mut weighted: i64 = 0;
+    let mut p95: i64 = 0;
+    while remaining > 0 {
+        let len: i64 = if remaining < 1024 { remaining } else { 1024 };
+        let mut before: i64 = 0;
+        for i in 0i64..len {
+            state = state * 48271 % 2147483647;
+            values[i] = state % 10000;
+            before += values[i];
+        }
+
+        // Shell sort: insertion sort each subsequence at decreasing gaps.
+        let mut gap = len / 2;
+        while gap > 0 {
+            for i in gap..len {
+                let key = values[i];
+                let mut j = i;
+                while j >= gap && values[j - gap] > key {
+                    values[j] = values[j - gap];
+                    j -= gap;
+                }
+                values[j] = key;
+            }
+            gap /= 2;
+        }
+
+        let mut after: i64 = 0;
+        for i in 0i64..len {
+            if i > 0 && values[i - 1] > values[i] { return 1; }
+            after += values[i];
+            weighted += (i + 1) * values[i];
+        }
+        if before != after { return 1; }
+        sum += after;
+        p95 += values[(95 * len - 1) / 100];
+        remaining -= len;
+    }
+    println_i64(sum);
+    println_i64(weighted);
+    println_i64(p95);
+    0
+}
+
+fn simulate(count: i64, seed: i64) -> i32 {
+    let mut state = seed;
+    let mut pending: i64 = 0;
+    let mut served: i64 = 0;
+    let mut admitted: i64 = 0;
+    let mut drops: i64 = 0;
+    let mut wait: i64 = 0;
+    for i in 0i64..count {
+        state = state * 48271 % 2147483647;
+        let gap = state % 16;
+        let service = (state / 16) % 14 + 1;
+        let drained = if pending < gap { pending } else { gap };
+        served += drained;
+        pending -= drained;
+        if pending + service > 64 {
+            drops += 1;
+        } else {
+            wait += pending;
+            pending += service;
+            admitted += service;
+        }
+    }
+    if admitted != served + pending || pending > 64 { return 1; }
+    println_i64(drops);
+    println_i64(wait);
+    println_i64(pending);
+    0
+}
+
+fn main() -> i32 {
+    if args_count() == 4 {
+        let count = number(args_get(2));
+        let seed = number(args_get(3));
+        if count > 0 && seed > 0 {
+            if str_eq(args_get(1), "sort") {
+                let mut values: [i64; 1024] = [0i64; 1024];
+                return sort_windows(&mut values, count, seed);
+            }
+            if str_eq(args_get(1), "queue") { return simulate(count, seed); }
+        }
+    }
+    eprintln_str("usage: workload {sort|queue} count seed");
+    2
+}

@@ -1,0 +1,23 @@
+// T-Handle: the clause takes an i32, but the whole expression returns bool.
+// EXPECT: 1
+
+effect Pick { op val() -> i32; }
+
+deep handler IsZero for Pick {
+    return(n) { n == 0i32 }
+    op val() { resume(0) }
+}
+
+deep handler Matches for Pick {
+    let expected: i32
+    return(n) { n == expected }
+    op val() { resume(2) }
+}
+
+fn main() -> i32 {
+    let yes: bool = with IsZero {} handle { perform Pick.val() };
+    let no = with Matches { expected: 3 } handle { perform Pick.val() };
+    if !yes || no { return 1; }
+    println_int(1);
+    0
+}

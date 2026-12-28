@@ -1,0 +1,15 @@
+// COMPILE_FAIL: one compiled comparison cannot silently truncate the second input
+// EXPECT: type mismatch
+
+effect Read { op read() -> i32; }
+
+deep handler Choose for Read {
+    return(x) { if x == 0 { 7i64 } else { 9i64 } }
+    op read() { resume(0) }
+}
+
+fn main() -> i32 {
+    with Choose {} handle { perform Read.read() };
+    with Choose {} handle { perform Read.read(); 8589934592i64 };
+    0
+}

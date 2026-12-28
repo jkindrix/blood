@@ -1,0 +1,34 @@
+// Preserve the upper word on general, arithmetic and state-only returns.
+// EXPECT: 1
+
+effect Read { op read() -> i64; }
+
+deep handler Bump for Read {
+    return(x) {
+        if x == 0i64 { return 1i64; }
+        x + 2i64
+    }
+    op read() { resume(8589934592i64) }
+}
+
+deep handler Increment for Read {
+    return(x) { x + 1 }
+    op read() { resume(8589934592i64) }
+}
+
+deep handler Saved for Read {
+    let value: i64
+    return(x) { value }
+    op read() { resume(0i64) }
+}
+
+fn main() -> i32 {
+    let a: i64 = with Bump {} handle { perform Read.read() };
+    let b: i64 = with Increment {} handle { perform Read.read() };
+    let c: i64 = with Saved { value: 8589934595i64 } handle { perform Read.read() };
+    if a != 8589934594i64 { return 1; }
+    if b != 8589934593i64 { return 2; }
+    if c != 8589934595i64 { return 3; }
+    println_int(1);
+    0
+}

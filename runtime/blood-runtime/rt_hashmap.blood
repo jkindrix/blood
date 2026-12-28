@@ -418,11 +418,11 @@ pub fn rt_hashmap_clone(src: *mut u8, ks: i64, vs: i64, kk: i32, out: *mut u8) {
 // caller does not mix them for the same logical (K, V) type.
 //
 // fn signatures:
-//   hash_fn: fn(*mut u8, *mut u64) — folds `*key_ptr` into `*state_ptr`
+//   hash_fn: fn(*mut u8, &mut u64) — folds `*key_ptr` into `*state_ptr`
 //   eq_fn:   fn(*mut u8, *mut u8) -> bool — returns true iff keys equal
 // ============================================================
 
-fn hash_key_fn(key_addr: i64, hash_fn: fn(*mut u8, *mut u64)) -> u64 {
+fn hash_key_fn(key_addr: i64, hash_fn: fn(*mut u8, &mut u64)) -> u64 {
     let mut state: u64 = FNV_OFF();
     let key_ptr: *mut u8 = alloc.addr_to_ptr(key_addr);
     hash_fn(key_ptr, &mut state);
@@ -435,7 +435,7 @@ fn keys_eq_fn(a: i64, b: i64, eq_fn: fn(*mut u8, *mut u8) -> bool) -> bool {
     eq_fn(a_ptr, b_ptr)
 }
 
-fn ensure_cap_fn(m: *mut u8, ks: i64, vs: i64, hash_fn: fn(*mut u8, *mut u64)) {
+fn ensure_cap_fn(m: *mut u8, ks: i64, vs: i64, hash_fn: fn(*mut u8, &mut u64)) {
     let cap: i64 = get_cap(m);
     if cap == 0 {
         let st: i64 = stride(ks, vs);
@@ -452,7 +452,7 @@ fn ensure_cap_fn(m: *mut u8, ks: i64, vs: i64, hash_fn: fn(*mut u8, *mut u64)) {
     }
 }
 
-fn do_resize_fn(m: *mut u8, ks: i64, vs: i64, hash_fn: fn(*mut u8, *mut u64)) {
+fn do_resize_fn(m: *mut u8, ks: i64, vs: i64, hash_fn: fn(*mut u8, &mut u64)) {
     let old_cap: i64 = get_cap(m);
     let old_data: i64 = get_data(m);
     let st: i64 = stride(ks, vs);
@@ -498,7 +498,7 @@ fn do_resize_fn(m: *mut u8, ks: i64, vs: i64, hash_fn: fn(*mut u8, *mut u64)) {
 #[export_name = "hashmap_insert_fn"]
 pub fn rt_hashmap_insert_fn(m: *mut u8, key: *mut u8, val: *mut u8,
                             ks: i64, vs: i64,
-                            hash_fn: fn(*mut u8, *mut u64),
+                            hash_fn: fn(*mut u8, &mut u64),
                             eq_fn: fn(*mut u8, *mut u8) -> bool,
                             old_out: *mut u8) -> i32 {
     ensure_cap_fn(m, ks, vs, hash_fn);
@@ -550,7 +550,7 @@ pub fn rt_hashmap_insert_fn(m: *mut u8, key: *mut u8, val: *mut u8,
 #[export_name = "hashmap_get_fn"]
 pub fn rt_hashmap_get_fn(m: *mut u8, key: *mut u8,
                          ks: i64, vs: i64,
-                         hash_fn: fn(*mut u8, *mut u64),
+                         hash_fn: fn(*mut u8, &mut u64),
                          eq_fn: fn(*mut u8, *mut u8) -> bool,
                          val_out: *mut u8) -> i32 {
     let cap: i64 = get_cap(m);
@@ -586,7 +586,7 @@ pub fn rt_hashmap_get_fn(m: *mut u8, key: *mut u8,
 #[export_name = "hashmap_contains_key_fn"]
 pub fn rt_hashmap_contains_key_fn(m: *mut u8, key: *mut u8,
                                   ks: i64, vs: i64,
-                                  hash_fn: fn(*mut u8, *mut u64),
+                                  hash_fn: fn(*mut u8, &mut u64),
                                   eq_fn: fn(*mut u8, *mut u8) -> bool) -> i32 {
     let cap: i64 = get_cap(m);
     if cap == 0 { return 0; }
@@ -618,7 +618,7 @@ pub fn rt_hashmap_contains_key_fn(m: *mut u8, key: *mut u8,
 #[export_name = "hashmap_remove_fn"]
 pub fn rt_hashmap_remove_fn(m: *mut u8, key: *mut u8,
                             ks: i64, vs: i64,
-                            hash_fn: fn(*mut u8, *mut u64),
+                            hash_fn: fn(*mut u8, &mut u64),
                             eq_fn: fn(*mut u8, *mut u8) -> bool,
                             val_out: *mut u8) -> i32 {
     let cap: i64 = get_cap(m);

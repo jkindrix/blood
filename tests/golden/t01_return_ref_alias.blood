@@ -1,0 +1,21 @@
+// EXPECT: 42
+// EXPECT: 99
+// The reference escapes, but its referent belongs to the caller.
+struct Pair { x: i32, y: i32 }
+
+fn pass(r: &i32) -> &i32 {
+    let alias: &i32 = r;
+    alias
+}
+
+fn second(p: &Pair) -> &i32 {
+    let alias: &i32 = &p.y;
+    alias
+}
+
+fn main() -> i32 {
+    let pair = Pair { x: 42, y: 99 };
+    println_int(*pass(&pair.x));
+    println_int(*second(&pair));
+    0
+}

@@ -258,6 +258,18 @@ impl PatternMatrix {
 // Type Checker
 // ============================================================
 
+/// One compiled clause has one T -> U signature. A direct state projection
+/// ignores T. Identity clauses need no entry: they work at every T.
+pub struct HandlerReturnSig {
+    pub input: Option<type_intern.TyId>,
+    pub output: type_intern.TyId,
+    /// Only literals still unconstrained after checking the clause wait for T/U.
+    pub numeric_ids: Vec<u32>,
+    pub queued: bool,
+    pub span: common.Span,
+    pub module_index: u32,
+}
+
 /// The main type checker.
 ///
 /// This struct coordinates type checking for an entire HIR crate.
@@ -274,6 +286,8 @@ pub struct TypeChecker {
     pub unifier: unify.Unifier,
     /// Current function's return type.
     pub return_ty: Option<type_intern.TyId>,
+    /// In a return clause, a cast cannot choose the parameter's source type.
+    pub current_handler_input: Option<type_intern.TyId>,
     /// Whether we're currently in a loop.
     pub in_loop: bool,
     /// Type of the current loop (for break values).
@@ -285,6 +299,11 @@ pub struct TypeChecker {
     pub local_base: u32,
     /// Type errors collected during checking.
     pub errors: Vec<typeck_types.TypeError>,
+    /// Legacy mixed-width unsigned shifts in imported modules (issue #4).
+    pub import_shift_warnings: Vec<typeck_types.TypeError>,
+    /// Only phase 2b previously admitted ill-typed imports. Other phases
+    /// already diagnose errors even when their module index is non-zero.
+    pub checking_external_body: bool,
     /// Function signature info by DefId.index for O(1) lookup.
     pub fn_sigs: Vec<Option<typeck_info.FnSigInfo>>,
     /// Struct info by DefId.index for O(1) lookup.
@@ -375,9 +394,9 @@ pub struct TypeChecker {
     /// Map from handler DefId index to handler kind (true = deep).
     /// Populated during item registration. Used by with/handle linearity checking.
     pub handler_kind_hash: hashmap.HashMapU64U32,
-    /// Maps handler DefId → 1 if handler has a non-identity return clause.
-    /// Used by infer_with_handle to return fresh Infer instead of body_ty.
-    pub handler_transforming_return_hash: hashmap.HashMapU64U32,
+    /// Handler DefId → index into the inferred return signatures.
+    pub handler_return_hash: hashmap.HashMapU64U32,
+    pub handler_returns: Vec<HandlerReturnSig>,
     /// Maps handler DefId → handled effect DefId for effect-row dispatch.
     pub handler_effect_hash: hashmap.HashMapU64U32,
     /// Maps handler DefId → index in handler_effect_type_args_store.
@@ -491,11 +510,14 @@ impl TypeChecker {
             subst_table: unify.SubstTable.new(),
             unifier: unify.Unifier.new(),
             return_ty: Option.None,
+            current_handler_input: Option.None,
             in_loop: false,
             loop_ty: Option.None,
             locals: Vec.new(),
             local_base: 0,
             errors: Vec.new(),
+            import_shift_warnings: Vec.new(),
+            checking_external_body: false,
             fn_sigs: Vec.new(),
             structs: Vec.new(),
             enums: Vec.new(),
@@ -536,7 +558,8 @@ impl TypeChecker {
             resume_count: 0,
             handler_state_types: Vec.new(),
             handler_kind_hash: hashmap.HashMapU64U32.new(),
-            handler_transforming_return_hash: hashmap.HashMapU64U32.new(),
+            handler_return_hash: hashmap.HashMapU64U32.new(),
+            handler_returns: Vec.new(),
             handler_effect_hash: hashmap.HashMapU64U32.new(),
             handler_effect_type_args_hash: hashmap.HashMapU64U32.new(),
             handler_effect_type_args_store: Vec.new(),
@@ -580,11 +603,14 @@ impl TypeChecker {
             subst_table: unify.SubstTable.new(),
             unifier: unify.Unifier.new_from(start_ty_var),
             return_ty: Option.None,
+            current_handler_input: Option.None,
             in_loop: false,
             loop_ty: Option.None,
             locals: Vec.new(),
             local_base: 0,
             errors: Vec.new(),
+            import_shift_warnings: Vec.new(),
+            checking_external_body: false,
             fn_sigs: Vec.new(),
             structs: Vec.new(),
             enums: Vec.new(),
@@ -625,7 +651,8 @@ impl TypeChecker {
             resume_count: 0,
             handler_state_types: Vec.new(),
             handler_kind_hash: hashmap.HashMapU64U32.new(),
-            handler_transforming_return_hash: hashmap.HashMapU64U32.new(),
+            handler_return_hash: hashmap.HashMapU64U32.new(),
+            handler_returns: Vec.new(),
             handler_effect_hash: hashmap.HashMapU64U32.new(),
             handler_effect_type_args_hash: hashmap.HashMapU64U32.new(),
             handler_effect_type_args_store: Vec.new(),
@@ -660,6 +687,17 @@ impl TypeChecker {
             generic_impl_method_defs: Vec.new(),
             def_names: Vec.new(),
         }
+    }
+
+    /// Queue the clause's literals for the caller's normal end-of-body defaults.
+    /// A nested clause can see the signature before its body has been checked.
+    pub fn queue_handler_numbers(self: &mut Self, idx: usize) {
+        if self.handler_returns[idx].queued || self.handler_returns[idx].numeric_ids.len() == 0 { return; }
+        for i in 0usize..self.handler_returns[idx].numeric_ids.len() {
+            let id = self.handler_returns[idx].numeric_ids[i];
+            self.numeric_infer_ids.push(id);
+        }
+        self.handler_returns[idx].queued = true;
     }
 
     /// Generates a fresh inference type variable.

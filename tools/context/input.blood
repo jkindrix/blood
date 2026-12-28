@@ -1,0 +1,144 @@
+// Linux: open one component at a time, relative to the already-open parent.
+// Don't canonicalize then reopen by name: that would follow links on the second open.
+bridge "C" File {
+    fn openat(dir: i32, name: *const u8, flags: i32, mode: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn read(fd: i32, buf: *mut u8, count: u64) -> i64;
+}
+
+fn open_source(path: &str) -> i32 {
+    let at_fdcwd: i32 = -100;
+    let directory: i32 = 0x10000;
+    let nofollow: i32 = 0x20000;
+    let nonblock: i32 = 0x800;
+    let bytes = path.as_bytes();
+    // Restrict paths to printable ASCII, excluding hidden and parent components.
+    for i in 0usize..bytes.len() {
+        if bytes[i] < 32 || bytes[i] > 126 { return -1; }
+    }
+    if bytes.len() < 7 || slice(path, bytes.len() - 6, bytes.len()).as_str() != ".blood" { return -1; }
+    let mut dir = at_fdcwd;
+    let mut part = String.new();
+    for i in 0usize..(bytes.len() + 1) {
+        let last = i == bytes.len();
+        if last || bytes[i] == 47 {
+            if part.len() == 0 || part.as_str().as_bytes()[0] == 46 {
+                if dir != at_fdcwd { File.close(dir); }
+                return -1;
+            }
+            part.push(0 as char);
+            let flags = if last { nofollow | nonblock } else { nofollow | directory };
+            // The NUL-terminated component stays live through openat.
+            let name = @unsafe { part.as_str() as *const u8 };
+            let fd = File.openat(dir, name, flags, 0);
+            if dir != at_fdcwd { File.close(dir); }
+            if fd < 0 || last { return fd; }
+            dir = fd;
+            part = String.new();
+        } else {
+            part.push(bytes[i] as char);
+        }
+    }
+    -1
+}
+
+// Lexer spans are byte offsets; String.push takes a Unicode scalar, not a byte.
+struct Decoder {
+    left: u32,
+    code: u32,
+    minimum: u32,
+}
+
+impl Decoder {
+    fn new() -> Decoder { Decoder { left: 0, code: 0, minimum: 0 } }
+
+    fn feed(self: &mut Self, out: &mut String, b: u8) -> bool {
+        if self.left > 0 {
+            if b < 128 || b > 191 { return false; }
+            self.code = self.code * 64 + (b as u32 - 128);
+            self.left -= 1;
+            if self.left == 0 {
+                let c = self.code;
+                if c < self.minimum || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { return false; }
+                out.push(c as char);
+            }
+        } else if b == 0 {
+            return false;
+        } else if b < 128 {
+            out.push(b as char);
+        } else if b >= 194 && b <= 223 {
+            self.left = 1; self.code = b as u32 - 192; self.minimum = 128;
+        } else if b >= 224 && b <= 239 {
+            self.left = 2; self.code = b as u32 - 224; self.minimum = 2048;
+        } else if b >= 240 && b <= 244 {
+            self.left = 3; self.code = b as u32 - 240; self.minimum = 65536;
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+fn read_source(fd: i32) -> Option<String> {
+    let max_bytes: i64 = 1048576;
+    let size = File.lseek(fd, 0, 2);
+    if size < 0 || size > max_bytes || File.lseek(fd, 0, 0) != 0 { return Option.None; }
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let mut source = String.new();
+    let mut decoder = Decoder.new();
+    let mut total: i64 = 0;
+    loop {
+        // read writes at most the size of this live local array.
+        let ptr = @unsafe { &mut buf[0] as *mut u8 };
+        let n = File.read(fd, ptr, 4096);
+        if n == 0 { break; }
+        if n < 0 || total + n > size { return Option.None; }
+        total += n;
+        for i in 0usize..(n as usize) {
+            if !decoder.feed(&mut source, buf[i]) { return Option.None; }
+        }
+    }
+    if total != size || decoder.left != 0 { return Option.None; }
+    Option.Some(source)
+}
+
+pub fn load(path: &str) -> Option<String> {
+    let fd = open_source(path);
+    if fd < 0 { return Option.None; }
+    let result = read_source(fd);
+    File.close(fd);
+    result
+}
+
+/// Copy a range on token boundaries from validated source.
+pub fn slice(source: &str, start: usize, end: usize) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String.new();
+    let mut decoder = Decoder.new();
+    for i in start..end {
+        if !decoder.feed(&mut out, bytes[i]) { panic!("invalid source boundary"); }
+    }
+    out
+}
+
+pub fn quote(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let digits = "0123456789abcdef".as_bytes();
+    let mut decoder = Decoder.new();
+    out.push('"');
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        if b == 34 { out.push_str("\\\""); }
+        else if b == 92 { out.push_str("\\\\"); }
+        else if b == 10 { out.push_str("\\n"); }
+        else if b == 13 { out.push_str("\\r"); }
+        else if b == 9 { out.push_str("\\t"); }
+        else if b < 32 {
+            out.push_str("\\u00");
+            out.push(digits[(b / 16) as usize] as char);
+            out.push(digits[(b % 16) as usize] as char);
+        } else if !decoder.feed(out, b) { panic!("invalid JSON string boundary"); }
+    }
+    out.push('"');
+}

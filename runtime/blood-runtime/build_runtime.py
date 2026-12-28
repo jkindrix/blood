@@ -35,18 +35,17 @@ def process_ir(input_path, output_path):
     # Step 3: Collect other missing builtins we need to inject
     inject_names = {
         'str_len', 'str_len_usize', 'env_get', 'println_u64',
-        'blood_float64_to_bits', '__builtin_safepoint_check',
+        'blood_float64_to_bits',
         'call_handler_op', 'println_int', 'println_bool', 'print_int',
         # Stage 2 print builtins
-        'println_i64', 'print_i64', 'println_char', 'println_f32', 'println_f64',
+        'println_i64', 'print_i64', 'println_f32', 'println_f64',
+        'print_u64', 'print_f64', 'print_f64_prec',
         # Stage 2 type conversion builtins
         'i32_to_i64', 'i64_to_i32', 'size_of_bool', 'size_of_i32', 'size_of_i64',
         # Stage 2 number-to-string conversions
         'i64_to_string', 'u64_to_string', 'f32_to_string', 'f64_to_string',
         'i8_to_string', 'i16_to_string', 'i128_to_string',
         'u8_to_string', 'u16_to_string', 'u32_to_string', 'u128_to_string',
-        # Stage 2 file I/O
-        'file_delete',
         # Thread spawn/join
         'blood_thread_spawn', 'blood_thread_join',
         # Fiber/scheduler builtins
@@ -57,7 +56,6 @@ def process_ir(input_path, output_path):
         '__builtin_fiber_is_finished', '__builtin_fiber_cancel',
         '__builtin_fiber_race',
         '__builtin_scheduler_init', '__builtin_scheduler_shutdown',
-        '__builtin_safepoint_request',
     }
 
     # Step 4: Strip conflicting declares, builtin declares, and unwanted defines
@@ -127,11 +125,6 @@ def process_ir(input_path, output_path):
     impl_lines.append('  ret i64 %len\n')
     impl_lines.append('}\n')
 
-    # __builtin_safepoint_check() : no-op for single-threaded Stage 1
-    impl_lines.append('define void @__builtin_safepoint_check() {\n')
-    impl_lines.append('  ret void\n')
-    impl_lines.append('}\n')
-
     # blood_float64_to_bits(double) -> i64 : bitcast f64 to i64
     impl_lines.append('define i64 @blood_float64_to_bits(double %val) {\n')
     impl_lines.append('  %bits = bitcast double %val to i64\n')
@@ -192,6 +185,22 @@ def process_ir(input_path, output_path):
 
     # --- Stage 2 print builtins ---
 
+    # Selfhost cannot yet emit variadic bridge calls. Reuse the %lu and %g
+    # formats from the number-to-string conversions below. %.*f takes the
+    # decimal precision before the double, unlike the Blood signature. Keep
+    # it signed: printf treats a negative precision as omitted.
+    impl_lines.append('@.fmt_f_prec = private unnamed_addr constant [5 x i8] c"%.*f\\00"\n')
+    for name, params, fmt, args in [
+        ('print_u64', 'i64 %val', 'fmt_lu', 'i64 %val'),
+        ('print_f64', 'double %val', 'fmt_g', 'double %val'),
+        ('print_f64_prec', 'double %val, i32 %prec', 'fmt_f_prec', 'i32 %prec, double %val'),
+    ]:
+        impl_lines.append(f'define void @{name}({params}) {{\n')
+        impl_lines.append(f'  call i32 (ptr, ...) @printf(ptr @.{fmt}, {args})\n')
+        impl_lines.append('  call i32 @fflush(ptr null)\n')
+        impl_lines.append('  ret void\n')
+        impl_lines.append('}\n')
+
     # println_i64(i64) -> void
     impl_lines.append('@.fmt_i64 = private unnamed_addr constant [5 x i8] c"%ld\\0A\\00"\n')
     impl_lines.append('define void @println_i64(i64 %val) {\n')
@@ -204,14 +213,6 @@ def process_ir(input_path, output_path):
     impl_lines.append('@.fmt_i64_nn = private unnamed_addr constant [4 x i8] c"%ld\\00"\n')
     impl_lines.append('define void @print_i64(i64 %val) {\n')
     impl_lines.append('  call i32 (ptr, ...) @printf(ptr @.fmt_i64_nn, i64 %val)\n')
-    impl_lines.append('  call i32 @fflush(ptr null)\n')
-    impl_lines.append('  ret void\n')
-    impl_lines.append('}\n')
-
-    # println_char(i32) -> void : print Unicode code point as character + newline
-    impl_lines.append('define void @println_char(i32 %c) {\n')
-    impl_lines.append('  call i32 @putchar(i32 %c)\n')
-    impl_lines.append('  call i32 @putchar(i32 10)\n')
     impl_lines.append('  call i32 @fflush(ptr null)\n')
     impl_lines.append('  ret void\n')
     impl_lines.append('}\n')
@@ -251,12 +252,8 @@ def process_ir(input_path, output_path):
     # --- Stage 2 number-to-string conversions ---
     # Pattern: snprintf to stack buffer -> calloc + memcpy -> return { ptr, i64 }
 
-    for decl_name in ['snprintf', 'unlink']:
-        if decl_name not in remaining_declares and decl_name not in defined:
-            if decl_name == 'snprintf':
-                impl_lines.append('declare i32 @snprintf(ptr, i64, ptr, ...)\n')
-            elif decl_name == 'unlink':
-                impl_lines.append('declare i32 @unlink(ptr)\n')
+    if 'snprintf' not in remaining_declares and 'snprintf' not in defined:
+        impl_lines.append('declare i32 @snprintf(ptr, i64, ptr, ...)\n')
 
     # Helper: format a value via snprintf, allocate result, return { ptr, i64 }
     # Each *_to_string function follows this pattern with type-specific format.
@@ -379,22 +376,6 @@ def process_ir(input_path, output_path):
     impl_lines.append('  %r1 = insertvalue { ptr, i64 } undef, ptr %mem, 0\n')
     impl_lines.append('  %r2 = insertvalue { ptr, i64 } %r1, i64 %len64, 1\n')
     impl_lines.append('  ret { ptr, i64 } %r2\n')
-    impl_lines.append('}\n')
-
-    # --- Stage 2 file I/O ---
-
-    # file_delete({ ptr, i64 }) -> i1 : null-terminate path, call unlink
-    # Field 1 is packed: (gen << 32) | len. Mask to lower 32 bits for length.
-    impl_lines.append('define i1 @file_delete({ ptr, i64 } %path) {\n')
-    impl_lines.append('  %pptr = extractvalue { ptr, i64 } %path, 0\n')
-    impl_lines.append('  %ppacked = extractvalue { ptr, i64 } %path, 1\n')
-    impl_lines.append('  %plen = and i64 %ppacked, 4294967295\n')
-    impl_lines.append('  %bsz = add i64 %plen, 1\n')
-    impl_lines.append('  %pbuf = call ptr @calloc(i64 %bsz, i64 1)\n')
-    impl_lines.append('  call void @llvm.memcpy.p0.p0.i64(ptr %pbuf, ptr %pptr, i64 %plen, i1 false)\n')
-    impl_lines.append('  %rc = call i32 @unlink(ptr %pbuf)\n')
-    impl_lines.append('  %ok = icmp eq i32 %rc, 0\n')
-    impl_lines.append('  ret i1 %ok\n')
     impl_lines.append('}\n')
 
     # --- Thread spawn/join ---
@@ -551,9 +532,6 @@ def process_ir(input_path, output_path):
     impl_lines.append('done:\n')
     impl_lines.append('  ret void\n')
     impl_lines.append('}\n')
-
-    # __builtin_safepoint_request() -> void : no-op (no preemption in Blood runtime)
-    impl_lines.append('define void @__builtin_safepoint_request() {\n  ret void\n}\n')
 
     # env_get({ptr, i64}) -> {ptr, i64} : get environment variable
     # Extract name, null-terminate, call getenv, return as &str

@@ -1,0 +1,26 @@
+// Test: print_f* matches println_f* formatting without the newline.
+// The precision variants count decimal places, not significant digits.
+// EXPECT: 2.5|-1.5|1.23457e+06!
+// EXPECT: -1.38|4
+// EXPECT: 2.5000|1.062
+// EXPECT: 16777217.0!
+fn main() -> i32 {
+    print_f32(2.5f32);
+    print_str("|");
+    print_f64(-1.5);
+    print_str("|");
+    print_f64(1234567.0);
+    println_str("!");
+
+    print_f32_prec(-1.375f32, 2);
+    print_str("|");
+    println_f64_prec(3.75, 0);
+    print_f64_prec(2.5, 4);
+    print_str("|");
+    println_f32_prec(1.0625f32, 3);
+
+    // This integer cannot be represented exactly as f32.
+    print_f64_prec(16777217.0, 1);
+    println_str("!");
+    0
+}

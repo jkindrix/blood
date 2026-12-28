@@ -256,27 +256,109 @@ fn find_return_type_cached(
     }
 }
 
-/// O(1) lookup for whether a body is a handler return clause.
-fn is_handler_return_cached(
-    items: &Vec<hir_lower_ctx.ItemEntry>,
-    target_body_id: hir_def.BodyId,
-    cache: &hashmap.HashMapU64U32,
-) -> bool {
-    match cache.get(target_body_id.index as u64) {
-        Option.Some(item_idx) => {
-            let entry = &items[item_idx as usize];
-            match &entry.item.kind {
-                &hir_item.ItemKind.Handler(ref handler_def) => {
-                    match &handler_def.return_clause {
-                        &Option.Some(ref rc) => rc.body_id.index == target_body_id.index,
-                        &Option.None => false,
-                    }
-                }
-                _ => false,
+/// Only a statement-free projection can bypass the compiled clause.
+/// In particular, `return(x) { log(); x }` still needs a concrete input.
+fn return_projection(expr: &hir_expr.Expr) -> Option<u32> {
+    match &expr.kind {
+        &hir_expr.ExprKind.Local(id) => Option.Some(id.index),
+        &hir_expr.ExprKind.Block(ref block) => {
+            if block.stmts.len() != 0 { return Option.None; }
+            match &block.expr {
+                &Option.Some(ref tail) => return_projection(tail.as_ref()),
+                &Option.None => Option.None,
             }
         }
-        Option.None => false,
+        _ => Option.None,
     }
+}
+
+/// Check return clauses before ordinary bodies, including forward uses. The
+/// parameter follows the state fields in HIR. Use its actual type variable and
+/// the same U checked for explicit returns and fallthrough, not fresh call-site
+/// guesses. The returned set prevents checking these bodies a second time.
+fn check_handler_returns(
+    checker: &mut typeck.TypeChecker,
+    items: &Vec<hir_lower_ctx.ItemEntry>,
+    bodies: &Vec<hir_lower_ctx.BodyEntry>,
+    cache: &hashmap.HashMapU64U32,
+    main_count: usize,
+) -> hashmap.HashMapU64U32 {
+    let mut checked = hashmap.HashMapU64U32.new();
+    for i in 0usize..items.len() {
+        match &items[i].item.kind {
+            &hir_item.ItemKind.Handler(ref h) => {
+                match &h.return_clause {
+                    &Option.Some(ref rc) => checked.insert(rc.body_id.index as u64, items[i].def_id.index),
+                    &Option.None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if checked.is_empty() { return checked; }
+    // Publish all signatures first: a clause can itself contain a with-handle.
+    for bi in 0usize..bodies.len() {
+        let entry = &bodies[bi];
+        match checked.get(entry.body_id.index as u64) {
+            Option.Some(owner) => {
+                let param = &entry.body.locals[(entry.body.param_count - 1) as usize];
+                let mut input = Option.Some(param.ty);
+                match return_projection(&entry.body.expr) {
+                    Option.Some(id) => {
+                        if id == param.id.index { continue; }
+                        input = Option.None;
+                    }
+                    Option.None => {}
+                }
+                let output = checker.fresh_infer();
+                checker.handler_return_hash.insert(owner as u64, checker.handler_returns.len() as u32);
+                checker.handler_returns.push(typeck.HandlerReturnSig {
+                    input, output, numeric_ids: Vec.new(), queued: false,
+                    span: entry.body.expr.span, module_index: entry.module_index,
+                });
+            }
+            Option.None => {}
+        }
+    }
+    for bi in 0usize..bodies.len() {
+        let entry = &bodies[bi];
+        match checked.get(entry.body_id.index as u64) {
+            Option.Some(owner) => {
+                let sig = checker.handler_return_hash.get(owner as u64);
+                let output = match sig {
+                    Option.Some(idx) => checker.handler_returns[idx as usize].output,
+                    Option.None => checker.fresh_infer(), // identity
+                };
+                checker.current_body_def_id = find_def_id_cached(items, entry.body_id, cache);
+                checker.current_module_index = entry.module_index;
+                checker.checking_external_body = bi >= main_count;
+                checker.current_effect_row = find_effect_row_cached(items, entry.body_id, cache);
+                checker.current_effect_type_args = find_effect_type_args_cached(items, entry.body_id, cache);
+                let start = checker.numeric_infer_ids.len();
+                let param = &entry.body.locals[(entry.body.param_count - 1) as usize];
+                checker.current_handler_input = Option.Some(param.ty);
+                check_body(checker, &entry.body, output, true);
+                checker.current_handler_input = Option.None;
+                match sig {
+                    Option.Some(idx) => {
+                        for n in start..checker.numeric_infer_ids.len() {
+                            let id = checker.numeric_infer_ids[n];
+                            let var = type_intern.type_interner().mk_infer(hir_def.TyVarId.new(id));
+                            let ty = checker.resolve(var);
+                            if type_intern.type_interner().infer_var(ty).is_some() {
+                                checker.handler_returns[idx as usize].numeric_ids.push(id);
+                            }
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    checker.checking_external_body = false;
+    checker.current_module_index = 0;
+    checked
 }
 
 /// O(1) lookup for the DefId of the item containing a body.
@@ -454,9 +536,7 @@ pub struct TypeCheckResult {
     pub success: bool,
     /// Type errors encountered.
     pub errors: Vec<typeck.TypeError>,
-    /// Errors found in imported module bodies (Phase 2b) other than arity
-    /// mismatches. Reported as warnings, not errors, until the remaining
-    /// sites are fixed (issue #4).
+    /// Mixed-width unsigned shifts in imported bodies (issue #4).
     pub module_warnings: Vec<typeck.TypeError>,
     /// The substitution table from type inference.
     /// Contains resolved type variables that must be applied during MIR lowering.
@@ -665,7 +745,7 @@ pub fn clone_typeck_result_to_heap(src: &TypeCheckResult) -> TypeCheckResult {
 /// Takes the lowering context which contains all items and bodies,
 /// and returns a TypeCheckResult indicating success or failure.
 pub fn check_types(ctx: &hir_lower_ctx.LoweringCtx) -> TypeCheckResult {
-    let mut checker = typeck.TypeChecker.new();
+    let mut checker = typeck.TypeChecker.new_from(ctx.next_ty_var);
 
     // Phase 1: Collect type information from items (needed for custom iterator for-in support)
     collect_item_signatures(&mut checker, &ctx.items, &ctx.interner, "");
@@ -677,24 +757,19 @@ pub fn check_types(ctx: &hir_lower_ctx.LoweringCtx) -> TypeCheckResult {
     build_and_cache_iter_next_table(&mut checker, &ctx.interner);
 
     // Phase 2: Type check all function bodies
+    let returns = check_handler_returns(&mut checker, &ctx.items, &ctx.bodies, &body_cache, ctx.bodies.len());
     for i in 0usize..ctx.bodies.len() {
         let body_entry = &ctx.bodies[i];
-        let mut return_ty = find_return_type_cached(&ctx.items, body_entry.body_id, &body_cache);
-        let is_handler_ret = is_handler_return_cached(&ctx.items, body_entry.body_id, &body_cache);
-        if is_handler_ret {
-            return_ty = checker.fresh_infer();
-        }
+        if returns.contains_key(body_entry.body_id.index as u64) { continue; }
+        let return_ty = find_return_type_cached(&ctx.items, body_entry.body_id, &body_cache);
         checker.current_body_def_id = find_def_id_cached(&ctx.items, body_entry.body_id, &body_cache);
         checker.current_effect_row = find_effect_row_cached(&ctx.items, body_entry.body_id, &body_cache);
         checker.current_effect_type_args = find_effect_type_args_cached(&ctx.items, body_entry.body_id, &body_cache);
         unify_handler_op_params_cached(&mut checker, &ctx.items, &body_entry.body, body_entry.body_id, &body_cache);
         setup_handler_op_context_cached(&mut checker, &ctx.items, body_entry.body_id, &body_cache);
-        // Mark handler return bodies after setup_handler_op_context (which resets resume_ty)
-        if is_handler_ret {
-            checker.resume_ty = Option.Some(return_ty);
-        }
-        check_body(&mut checker, &body_entry.body, return_ty);
+        check_body(&mut checker, &body_entry.body, return_ty, false);
     }
+    finish_handler_numbers(&mut checker);
 
     // Phase 3: Deferred resolution for Infer-receiver calls and field accesses
     resolve_pending_methods(&mut checker);
@@ -817,7 +892,7 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     // Phase 1f: Build iterator-next table for for-in loop desugaring
     build_and_cache_iter_next_table(&mut checker, &result.interner);
 
-    // Phase 2: Type check main file bodies (determines success/failure).
+    // Phase 2: Type check main file bodies.
     //
     // Perf diagnostics (Rev 4 instrumentation — permanent):
     // track per-body time to expose outliers during future typeck regressions.
@@ -829,13 +904,11 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     let mut slow_body_count: usize = 0;
     let mut over_1s_body_count: usize = 0;
     let mut total_check_ms: u64 = 0;
+    let returns = check_handler_returns(&mut checker, &result.items, &result.bodies, &body_cache, body_limit);
     for i in 0usize..body_limit {
         let body_entry = &result.bodies[i];
-        let mut return_ty = find_return_type_cached(&result.items, body_entry.body_id, &body_cache);
-        let is_handler_ret = is_handler_return_cached(&result.items, body_entry.body_id, &body_cache);
-        if is_handler_ret {
-            return_ty = checker.fresh_infer();
-        }
+        if returns.contains_key(body_entry.body_id.index as u64) { continue; }
+        let return_ty = find_return_type_cached(&result.items, body_entry.body_id, &body_cache);
         let found_def_id = find_def_id_cached(&result.items, body_entry.body_id, &body_cache);
         checker.current_body_def_id = found_def_id;
         checker.current_module_index = body_entry.module_index;
@@ -843,11 +916,8 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
         checker.current_effect_type_args = find_effect_type_args_cached(&result.items, body_entry.body_id, &body_cache);
         unify_handler_op_params_cached(&mut checker, &result.items, &body_entry.body, body_entry.body_id, &body_cache);
         setup_handler_op_context_cached(&mut checker, &result.items, body_entry.body_id, &body_cache);
-        if is_handler_ret {
-            checker.resume_ty = Option.Some(return_ty);
-        }
         let body_t0 = blood_clock_millis();
-        check_body(&mut checker, &body_entry.body, return_ty);
+        check_body(&mut checker, &body_entry.body, return_ty, false);
         let body_elapsed = blood_clock_millis() - body_t0;
         total_check_ms += body_elapsed;
         if body_elapsed > max_body_ms {
@@ -868,8 +938,6 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     }
     let t_p2_ms = blood_clock_millis() - t_p2_start;
 
-    // Capture main-file error count before checking external bodies.
-    let main_error_count = checker.errors.len();
     let t_p2b_start = blood_clock_millis();
     // Per-body Phase 2b diagnostics (matches Phase 2 pattern).
     let mut p2b_max_body_ms: u64 = 0;
@@ -879,13 +947,12 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     let mut p2b_total_check_ms: u64 = 0;
     let mut p2b_body_count: usize = 0;
 
-    // Phase 2b: Type check external module bodies to record method resolutions.
-    // These bodies are MIR-lowered and code-generated, so their method calls
-    // must be resolved. Errors from external bodies are discarded since each
-    // module is authoritative only when compiled as the main file.
+    // Phase 2b: Check external bodies before MIR lowering and code generation.
+    // Keep their errors, including the originating module index and notes.
     // Unchanged modules (whose codegen is also skipped) can be skipped here —
     // their cached .o files contain the correct code, and their method/field
     // resolutions are not needed when MIR lowering also skips them.
+    checker.checking_external_body = true;
     let mut j: usize = body_limit;
     while j < result.bodies.len() {
         let body_entry = &result.bodies[j];
@@ -896,11 +963,11 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
                 continue;
             }
         }
-        let mut return_ty = find_return_type_cached(&result.items, body_entry.body_id, &body_cache);
-        let is_handler_ret_ext = is_handler_return_cached(&result.items, body_entry.body_id, &body_cache);
-        if is_handler_ret_ext {
-            return_ty = checker.fresh_infer();
+        if returns.contains_key(body_entry.body_id.index as u64) {
+            j += 1;
+            continue;
         }
+        let return_ty = find_return_type_cached(&result.items, body_entry.body_id, &body_cache);
         let found_def_id = find_def_id_cached(&result.items, body_entry.body_id, &body_cache);
         checker.current_body_def_id = found_def_id;
         checker.current_module_index = body_entry.module_index;
@@ -908,11 +975,8 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
         checker.current_effect_type_args = find_effect_type_args_cached(&result.items, body_entry.body_id, &body_cache);
         unify_handler_op_params_cached(&mut checker, &result.items, &body_entry.body, body_entry.body_id, &body_cache);
         setup_handler_op_context_cached(&mut checker, &result.items, body_entry.body_id, &body_cache);
-        if is_handler_ret_ext {
-            checker.resume_ty = Option.Some(return_ty);
-        }
         let p2b_body_t0 = blood_clock_millis();
-        check_body(&mut checker, &body_entry.body, return_ty);
+        check_body(&mut checker, &body_entry.body, return_ty, false);
         let p2b_body_elapsed = blood_clock_millis() - p2b_body_t0;
         p2b_total_check_ms += p2b_body_elapsed;
         if p2b_body_elapsed > p2b_max_body_ms {
@@ -934,64 +998,9 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
         common.eprint_wrap_usize("", p2b_very_slow_body_count, "\n");
     }
 
-    // NEW-4: Keep ONLY ArityMismatch errors from Phase 2b; discard the rest.
-    //
-    // Phase 2b's original rationale (see comment above) was that external
-    // module bodies "may have unresolved cross-module paths that produce
-    // false errors." That's true for most error classes — unresolved names,
-    // type mismatches, missing methods, etc. can all be spurious when the
-    // scope for an external module isn't fully established as it would be
-    // if the module were compiled as the main file.
-    //
-    // Arity mismatches are the exception. The arity check in infer_call
-    // (typeck_expr.blood:1252) only fires when the callee has already
-    // resolved to a concrete Fn type — and that resolution requires the
-    // callee's signature to be registered correctly. If it resolved, the
-    // param count is authoritative, and an arg-count mismatch is a genuine
-    // bug regardless of whether the surrounding scope is fully populated.
-    //
-    // So we keep arity errors as errors and report everything else as a
-    // warning (issue #4: these used to be dropped silently, which hid real
-    // type errors in imported modules). This catches the bug class NEW-4 was tracking (silent wrong-arity calls that slipped
-    // through to codegen and emitted invalid LLVM IR, e.g. fd43ec7's
-    // rt_blood_register_allocation(addr, size, 2) call to a 2-arg function)
-    // without the scope expansion that would require fixing the error
-    // reporter to handle multi-module spans and fixing Phase 2b's scope
-    // handling for all other error classes.
-    let mut stashed_arity: Vec<typeck_types.TypeError> = Vec.new();
-    let mut stashed_warnings: Vec<typeck_types.TypeError> = Vec.new();
-    while checker.errors.len() > main_error_count {
-        match checker.errors.pop() {
-            Option.Some(err) => {
-                let is_arity = match &err.kind {
-                    &typeck_types.TypeErrorKind.ArityMismatch => true,
-                    _ => false,
-                };
-                if is_arity {
-                    stashed_arity.push(err);
-                } else {
-                    stashed_warnings.push(err);
-                }
-            }
-            Option.None => {}
-        }
-    }
-    // Popped in reverse; restore source order.
-    let mut module_warnings: Vec<typeck_types.TypeError> = Vec.new();
-    while stashed_warnings.len() > 0 {
-        match stashed_warnings.pop() {
-            Option.Some(err) => { module_warnings.push(err); }
-            Option.None => {}
-        }
-    }
-    while stashed_arity.len() > 0 {
-        match stashed_arity.pop() {
-            Option.Some(err) => {
-                checker.errors.push(err);
-            }
-            Option.None => {}
-        }
-    }
+    checker.checking_external_body = false;
+    finish_handler_numbers(&mut checker);
+    let module_warnings = checker.import_shift_warnings;
     // Later checks are not tied to one body; attribute them to the root file.
     checker.current_module_index = 0;
     let t_p2b_ms = blood_clock_millis() - t_p2b_start;
@@ -1400,17 +1409,7 @@ fn collect_item_signatures(
                 let hea_idx = checker.handler_effect_type_args_store.len() as u32;
                 checker.handler_effect_type_args_store.push(handler_eff_args);
                 checker.handler_effect_type_args_hash.insert(entry.def_id.index as u64, hea_idx);
-                // Register whether handler has a transforming (non-identity) return clause.
-                // Heuristic: if handler has state fields AND a return clause, the return
-                // clause likely references a state field (type independent of body type).
-                match &handler_def.return_clause {
-                    &Option.Some(_) => {
-                        if handler_def.state.len() > 0 {
-                            checker.handler_transforming_return_hash.insert(entry.def_id.index as u64, 1);
-                        }
-                    }
-                    &Option.None => {}
-                }
+                // The clause body supplies T and U after item registration.
             }
             &hir_item.ItemKind.Module(_) => {}
             &hir_item.ItemKind.Macro(_) => {}
@@ -3005,10 +3004,75 @@ fn count_usages_block(in_handled_body: bool, perform_error_spans: &mut Vec<commo
 // Body Type Checking
 // ============================================================
 
+/// Unused clauses still need concrete literal types when codegen emits them.
+fn finish_handler_numbers(checker: &mut typeck.TypeChecker) {
+    for i in 0usize..checker.handler_returns.len() {
+        checker.queue_handler_numbers(i);
+    }
+    default_numeric_literals(checker);
+    // Unification can choose a width, not reinterpret an integer as a bool
+    // or a float literal as an integer. Check only previously deferred IDs.
+    for i in 0usize..checker.handler_returns.len() {
+        let sig = &checker.handler_returns[i];
+        for j in 0usize..sig.numeric_ids.len() {
+            let id = sig.numeric_ids[j];
+            let var = type_intern.type_interner().mk_infer(hir_def.TyVarId.new(id));
+            let ty = checker.resolve(var);
+            let float = is_float_infer_id(&checker.float_infer_ids, id);
+            if !typeck_expr.handler_literal_fits(ty, float) {
+                checker.current_module_index = sig.module_index;
+                let note = if float { "handler clause requires a floating-point type" } else { "handler clause requires an integer type" };
+                checker.error_with_note(typeck_types.TypeErrorKind.TypeMismatch, sig.span, common.make_string(note));
+                break;
+            }
+        }
+    }
+    checker.current_module_index = 0;
+}
+
+fn default_numeric_literals(checker: &mut typeck.TypeChecker) {
+    // Default unresolved numeric inference variables:
+    // unsuffixed int literals → i32, unsuffixed float literals → f64.
+    while checker.resolved_numeric_cursor < checker.numeric_infer_ids.len() {
+        let raw_id = checker.numeric_infer_ids[checker.resolved_numeric_cursor];
+        let var_id = hir_def.TyVarId.new(raw_id);
+        let ty_id = type_intern.type_interner().mk_infer(var_id);
+        let resolved_id = checker.resolve(ty_id);
+        let resolved_kind = type_intern.type_interner().get(resolved_id);
+        match resolved_kind {
+            &type_intern.InternedTypeKind.Infer(resolved_var) => {
+                // Last-resort safety net: default unresolved unsuffixed numeric
+                // literals (int → i32, float → f64, matching Rust convention).
+                //
+                // BUG-6 was a bug where the defaulting loop fired ~78× during
+                // self-compilation because infer_cast didn't propagate the cast's
+                // target type back to literal/local source expressions. Session 8
+                // fixed that in typeck_expr.infer_cast. The counter (printed in
+                // every build's codegen pass2 summary) is now a regression
+                // indicator: if fires > 0, a new inference gap has opened up
+                // and should be investigated rather than silently masked.
+                //
+                // The fallback remains as a safety net for edge cases the fix
+                // doesn't cover — it's preferable to a silent ICE.
+                @unsafe { NUMERIC_DEFAULT_FIRES += 1; }
+                let default_ty = if is_float_infer_id(&checker.float_infer_ids, raw_id) {
+                    @unsafe { NUMERIC_DEFAULT_FIRES_FLOAT += 1; }
+                    type_intern.CommonTypes.f64_ty()
+                } else {
+                    type_intern.CommonTypes.i32_ty()
+                };
+                checker.subst_table.add_ty_subst_id(resolved_var, default_ty);
+            }
+            _ => {}
+        }
+        checker.resolved_numeric_cursor += 1;
+    }
+}
+
 /// Type checks a single function body.
 ///
-/// The return_ty comes from the function signature (not from body locals).
-fn check_body(checker: &mut typeck.TypeChecker, body: &hir_expr.Body, return_ty: type_intern.TyId) {
+/// A handler return clause infers its result instead of declaring a signature.
+fn check_body(checker: &mut typeck.TypeChecker, body: &hir_expr.Body, return_ty: type_intern.TyId, is_handler_return: bool) {
     let t_cb_setup = blood_clock_millis();
     // Clear locals for this body
     checker.clear_locals();
@@ -3071,7 +3135,18 @@ fn check_body(checker: &mut typeck.TypeChecker, body: &hir_expr.Body, return_ty:
     match &checker.return_ty {
         &Some(ret_ty) => {
             let ret_ty_id = type_intern.TyId.new(ret_ty.index);
-            if !checker.try_unify(body_ty, ret_ty_id, body.expr.span) {
+            if is_handler_return && body_ty.index == type_intern.CommonTypes.never().index {
+                // No fallthrough. infer_return has checked each explicit exit.
+                // Coerce the root block to that result for MIR, not the inferred
+                // result (possibly still a numeric variable) to `!`.
+                match type_intern.type_interner().get(body.expr.ty) {
+                    &type_intern.InternedTypeKind.Infer(var) => {
+                        checker.subst_table.add_ty_subst_id(var, ret_ty_id);
+                    }
+                    _ => checker.error_with_note(typeck_types.TypeErrorKind.CannotInfer, body.expr.span,
+                        common.make_string("cannot infer handler return clause result")),
+                }
+            } else if !checker.try_unify(body_ty, ret_ty_id, body.expr.span) {
                 typeck_expr.report_type_mismatch(checker, ret_ty_id, body_ty, body.expr.span);
             }
             // Defense-in-depth effect check. unify_effect_rows now enforces
@@ -3094,43 +3169,15 @@ fn check_body(checker: &mut typeck.TypeChecker, body: &hir_expr.Body, return_ty:
     // type checking. Generic functions use Infer for type parameters, so they
     // are skipped (the call site check catches undetermined vars there).
     // Handler bodies and other non-function contexts (status 0) are also skipped.
-    let fn_generic_status = get_fn_generic_status(checker);
+    let fn_generic_status = if is_handler_return { 0 } else { get_fn_generic_status(checker) };
     // fn_generic_status: 0 = not a function (handler/unknown), 1 = non-generic fn, 2 = generic fn
-    // Default unresolved numeric inference variables:
-    // unsuffixed int literals → i32, unsuffixed float literals → f64.
-    while checker.resolved_numeric_cursor < checker.numeric_infer_ids.len() {
-        let raw_id = checker.numeric_infer_ids[checker.resolved_numeric_cursor];
-        let var_id = hir_def.TyVarId.new(raw_id);
-        let ty_id = type_intern.type_interner().mk_infer(var_id);
-        let resolved_id = checker.resolve(ty_id);
-        let resolved_kind = type_intern.type_interner().get(resolved_id);
-        match resolved_kind {
-            &type_intern.InternedTypeKind.Infer(resolved_var) => {
-                // Last-resort safety net: default unresolved unsuffixed numeric
-                // literals (int → i32, float → f64, matching Rust convention).
-                //
-                // BUG-6 was a bug where the defaulting loop fired ~78× during
-                // self-compilation because infer_cast didn't propagate the cast's
-                // target type back to literal/local source expressions. Session 8
-                // fixed that in typeck_expr.infer_cast. The counter (printed in
-                // every build's codegen pass2 summary) is now a regression
-                // indicator: if fires > 0, a new inference gap has opened up
-                // and should be investigated rather than silently masked.
-                //
-                // The fallback remains as a safety net for edge cases the fix
-                // doesn't cover — it's preferable to a silent ICE.
-                @unsafe { NUMERIC_DEFAULT_FIRES += 1; }
-                let default_ty = if is_float_infer_id(checker, raw_id) {
-                    @unsafe { NUMERIC_DEFAULT_FIRES_FLOAT += 1; }
-                    type_intern.CommonTypes.f64_ty()
-                } else {
-                    type_intern.CommonTypes.i32_ty()
-                };
-                checker.subst_table.add_ty_subst_id(resolved_var, default_ty);
-            }
-            _ => {}
-        }
-        checker.resolved_numeric_cursor += 1;
+    if is_handler_return {
+        // Keep these literals unconstrained until `with` supplies T and the
+        // surrounding expression constrains U. queue_handler_numbers puts
+        // them back into the ordinary defaulting queue on first use.
+        checker.resolved_numeric_cursor = checker.numeric_infer_ids.len();
+    } else {
+        default_numeric_literals(checker);
     }
 
     if fn_generic_status == 1 {
@@ -3204,9 +3251,9 @@ fn get_fn_generic_status(checker: &mut typeck.TypeChecker) -> i32 {
 }
 
 /// Checks if a numeric inference variable originated from a float literal.
-fn is_float_infer_id(checker: &typeck.TypeChecker, raw_id: u32) -> bool {
-    for i in 0usize..checker.float_infer_ids.len() {
-        if checker.float_infer_ids[i] == raw_id {
+fn is_float_infer_id(float_infer_ids: &Vec<u32>, raw_id: u32) -> bool {
+    for i in 0usize..float_infer_ids.len() {
+        if float_infer_ids[i] == raw_id {
             return true;
         }
     }
