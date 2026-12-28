@@ -115,4 +115,8 @@ for broken in $'type A = i32\nconst B: i32 = 7;' $'type A = i32\nstatic B: i32 =
     printf '%s\n' "$broken" >bad.blood
     reject bad.blood
 done
+printf '%s\n' 'mod rules { pub mod invariant { pub struct Id; } } fn f(x: rules.invariant.Id) -> rules.invariant.Id / pure { x }' >qualified.blood
+[[ $("$bin" qualified.blood f) == *'"effects":"/ pure"'* ]] || fail 'contextual keywords in return paths'
+printf '%s\n' 'trait Marker {} fn f<T>(x: T) where fn(T) -> T / {}: Marker {}' >predicate.blood
+[[ $("$bin" predicate.blood f) == *'"signature":"fn f<T>(x: T) where fn(T) -> T / {}: Marker"'*'"effects":null'* ]] || fail 'callback effect in where predicate'
 printf 'context checks passed\n'

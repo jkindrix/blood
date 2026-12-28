@@ -269,7 +269,7 @@ impl<'src> Query<'src> {
                 if end == limit { end = i; }
                 return Option.Some(Header { keyword: key, name, span, end, terminator: i, effects });
             }
-            if clause(k) {
+            if clause(k) && prev != token.TokenKind.Dot {
                 in_clause = true;
                 // Contracts contain comparisons; `where` returns to type syntax.
                 in_contract = k != token.TokenKind.Where;
@@ -283,6 +283,10 @@ impl<'src> Query<'src> {
                 let head = p[i].kind;
                 if head == token.TokenKind.Semi || head == token.TokenKind.Slash || clause(head) { return Option.None; }
                 if head == token.TokenKind.LBrace { i = p[i].next; }
+            } else if k == token.TokenKind.Slash && in_clause && !in_contract && p[i + 1].kind == token.TokenKind.LBrace {
+                // A callback's effect row in a where predicate is part of
+                // the constraint, not the function body or the outer row.
+                i = p[i + 1].next;
             } else if k == token.TokenKind.Slash && !in_clause && (callable || kind == token.TokenKind.Handler) {
                 let row = p[i + 1].kind;
                 if row != token.TokenKind.LBrace && row != token.TokenKind.Pure && !row.can_be_ident() { return Option.None; }
