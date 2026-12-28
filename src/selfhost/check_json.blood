@@ -1,0 +1,168 @@
+module blood.check_json;
+
+// Machine-readable check diagnostics (docs/spec/DIAGNOSTICS.md §8.1).
+mod common;
+mod error;
+mod source;
+
+/// Use the driver's classification, including warnings with an E-prefixed code.
+pub fn format(filename: &str, success: bool, errors: &Vec<error.CompileError>, warnings: &Vec<error.CompileError>) -> String {
+    let mut out = String.new();
+    out.push_str("{\"success\":");
+    if success { out.push_str("true"); } else { out.push_str("false"); }
+    out.push_str(",\"diagnostics\":[");
+    let mut file = source.SourceFile.empty("");
+    for i in 0usize..errors.len() {
+        if i > 0 { out.push(','); }
+        append_diagnostic(&mut out, &errors[i], "error", filename, &mut file);
+    }
+    for i in 0usize..warnings.len() {
+        if i > 0 || errors.len() > 0 { out.push(','); }
+        append_diagnostic(&mut out, &warnings[i], "warning", filename, &mut file);
+    }
+    out.push_str("]}");
+    out
+}
+
+pub fn missing_input() -> String {
+    let mut errors: Vec<error.CompileError> = Vec.new();
+    let warnings: Vec<error.CompileError> = Vec.new();
+    errors.push(error.CompileError.new(error.CompilePhase.Parse, common.make_string("No source file specified")));
+    format("", false, &errors, &warnings)
+}
+
+fn append_diagnostic(out: &mut String, diag: &error.CompileError, level: &str, root: &str, file: &mut source.SourceFile) {
+    let path = match &diag.file {
+        &Option.Some(ref name) => name.as_str(),
+        &Option.None => root,
+    };
+    let phase = diag.phase.to_string();
+    let code = match &diag.code {
+        &Option.Some(ref id) => id.as_str(),
+        // Input failures and some post-typecheck checks have no registry code.
+        &Option.None => if diag.phase == error.CompilePhase.Parse { "E_INPUT" } else { "E_CHECK" },
+    };
+    out.push_str("{\"level\":");
+    quote(out, level);
+    out.push_str(",\"code\":");
+    quote(out, code);
+    out.push_str(",\"phase\":");
+    quote(out, phase.as_str());
+    out.push_str(",\"message\":");
+    quote(out, diag.message.as_str());
+    out.push_str(",\"file\":");
+    if path.len() == 0 { out.push_str("null"); } else { quote(out, path); }
+    out.push_str(",\"spans\":[");
+    match &diag.span {
+        &Option.Some(ref span) => append_span(out, span, path, file),
+        &Option.None => {}
+    }
+    out.push_str("],\"children\":[");
+    for i in 0usize..diag.notes.len() {
+        if i > 0 { out.push(','); }
+        append_child(out, "note", diag.notes[i].as_str());
+    }
+    let help = guidance(code);
+    if help.len() > 0 {
+        if diag.notes.len() > 0 { out.push(','); }
+        append_child(out, "help", help);
+    }
+    out.push_str("],\"rendered\":");
+    let mut header = common.make_string(level);
+    header.push('[');
+    header.push_str(code);
+    header.push_str("]: ");
+    header.push_str(diag.message.as_str());
+    quote(out, header.as_str());
+    out.push('}');
+}
+
+fn append_span(out: &mut String, span: &common.Span, path: &str, file: &mut source.SourceFile) {
+    // Offsets are local to the diagnostic's file, not necessarily the root.
+    // Reuse its line index across consecutive diagnostics.
+    if file.path.as_str() != path {
+        let read = source.read_file(path);
+        match &read.content {
+            &Option.Some(ref text) => { *file = source.SourceFile.new(path, text.as_str()); }
+            &Option.None => { return; }
+        }
+    }
+    if span.end < span.start || span.end > file.len() || (span.start == 0 && span.end == 0 && span.line == 0) {
+        return;
+    }
+    let (line, col) = file.offset_to_line_col(span.start);
+    let (end_line, end_col) = file.offset_to_line_col(span.end);
+    out.push_str("{\"file\":");
+    quote(out, path);
+    out.push_str(",\"byte_start\":");
+    out.push_str(common.format_usize(span.start).as_str());
+    out.push_str(",\"byte_end\":");
+    out.push_str(common.format_usize(span.end).as_str());
+    out.push_str(",\"line_start\":");
+    common.append_u32(out, line);
+    out.push_str(",\"column_start\":");
+    common.append_u32(out, col);
+    out.push_str(",\"line_end\":");
+    common.append_u32(out, end_line);
+    out.push_str(",\"column_end\":");
+    common.append_u32(out, end_col);
+    out.push_str(",\"is_primary\":true,\"label\":null,\"suggested_replacement\":null}");
+}
+
+fn append_child(out: &mut String, level: &str, message: &str) {
+    out.push_str("{\"level\":");
+    quote(out, level);
+    out.push_str(",\"message\":");
+    quote(out, message);
+    out.push_str(",\"spans\":[]}");
+}
+
+// Code-level advice only: a diagnostic is not proof that an edit is safe.
+fn guidance(code: &str) -> &str {
+    if code == "E0101" { return "Check for an unfinished expression or an unmatched opening delimiter before the end of the file."; }
+    if code == "E0109" { return "Use a type name such as `i32` or a declared type here, not a value."; }
+    if code == "E0110" { return "Supply an expression, such as a value or a function call, at this position."; }
+    if code == "E0201" { return "Use a value of the expected type, or correct the type annotation or signature."; }
+    if code == "E0211" { return "Compare the arguments at this call with the parameters in the declaration."; }
+    if code == "E0221" { return "Define a main function or check the file containing the entry point."; }
+    if code == "E0229" { return "Check the spelling and whether the name is defined or imported in this scope."; }
+    if code == "E_INPUT" { return "Pass the path of a readable Blood source file to check."; }
+    ""
+}
+
+fn quote(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let hex = "0123456789abcdef";
+    out.push('"');
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if b < 32 {
+            out.push_str("\\u00");
+            out.push(hex.as_bytes()[(b / 16) as usize] as char);
+            out.push(hex.as_bytes()[(b % 16) as usize] as char);
+        } else if b < 128 {
+            if b == 34 || b == 92 { out.push('\\'); }
+            out.push(b as char);
+        } else {
+            // String.push encodes a scalar, not a byte. Decode one UTF-8
+            // sequence and replace malformed input rather than emitting it.
+            let count = if b < 0xE0 { 1usize } else if b < 0xF0 { 2usize } else { 3usize };
+            let mut cp = (b as u32) & (63u32 >> (count as u32));
+            let mut n: usize = 0;
+            while n < count && i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                cp = (cp << 6) | ((bytes[i] as u32) & 63);
+                i += 1;
+                n += 1;
+            }
+            let overlong = (count == 2 && cp < 0x800) || (count == 3 && cp < 0x10000);
+            let surrogate = cp >= 0xD800 && cp <= 0xDFFF;
+            if b < 0xC2 || b > 0xF4 || n != count || overlong || surrogate || cp > 0x10FFFF {
+                cp = 0xFFFD;
+            }
+            out.push(cp as char);
+        }
+    }
+    out.push('"');
+}

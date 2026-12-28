@@ -453,7 +453,7 @@ fn is_skip_ty(ty: type_intern.TyId) -> bool {
         // Skip references — rvalue may produce T while place expects &T
         &type_intern.InternedTypeKind.Ref { inner: _, mutable: _ } => true,
         // Skip generic ADTs — substitution may differ
-        &type_intern.InternedTypeKind.Adt { def_id: _, ref args } => {
+        &type_intern.InternedTypeKind.Adt { def_id: _, args } => {
             interner.ty_list_len(args) > 0
         }
         _ => false,

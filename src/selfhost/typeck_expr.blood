@@ -319,8 +319,9 @@ pub fn report_type_mismatch(
     found: type_intern.TyId,
     span: common.Span,
 ) {
-    let expected_str = format_ty_for_error(checker, expected);
-    let found_str = format_ty_for_error(checker, found);
+    let shared = &*checker;
+    let expected_str = format_ty_for_error(shared, expected);
+    let found_str = format_ty_for_error(shared, found);
 
     let mut expected_note = common.make_string("expected `");
     expected_note.push_str(expected_str.as_str());
@@ -737,7 +738,7 @@ fn is_float_type_id(checker: &typeck.TypeChecker, ty: type_intern.TyId) -> bool 
 /// which have no bitwise representation in Blood. Returns the resolved type.
 fn reject_float_bitwise_operand(checker: &mut typeck.TypeChecker, left_ty: type_intern.TyId, op: &str, span: common.Span) -> type_intern.TyId {
     let resolved = checker.resolve(left_ty);
-    if is_float_type_id(checker, resolved) {
+    if is_float_type_id(&*checker, resolved) {
         let mut note = common.make_string("operator '");
         note.push_str(op);
         note.push_str("' cannot be applied to a floating-point type; convert to an integer first");
@@ -1109,6 +1110,41 @@ fn is_literal_zero(expr: &hir_expr.Expr) -> bool {
     }
 }
 
+/// Preserve the established warning only for concrete unsigned shifts in
+/// imports. Do not classify errors by their diagnostic text or note count:
+/// assignment type errors also arrive without expected/found notes.
+fn unsigned_width(ty: type_intern.TyId) -> u32 {
+    match type_intern.type_interner().get(ty) {
+        &type_intern.InternedTypeKind.Primitive(prim) => {
+            match prim {
+                hir_ty.PrimitiveTy.U8 => 8,
+                hir_ty.PrimitiveTy.U16 => 16,
+                hir_ty.PrimitiveTy.U32 => 32,
+                hir_ty.PrimitiveTy.U64 => 64,
+                hir_ty.PrimitiveTy.U128 => 128,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn unify_shift(checker: &mut typeck.TypeChecker, left: type_intern.TyId, right: type_intern.TyId, span: common.Span) {
+    if checker.checking_external_body && checker.current_module_index != 0 {
+        let lhs = checker.resolve(left);
+        let rhs = checker.resolve(right);
+        let count_width = unsigned_width(rhs);
+        if count_width > 0 && count_width < unsigned_width(lhs) {
+            let mut err = typeck_types.TypeError.new(typeck_types.TypeErrorKind.TypeMismatch, span);
+            err.module_index = checker.current_module_index;
+            err.notes.push(typeck_types.TypeNote.new(common.make_string("use the same unsigned integer type for both shift operands")));
+            checker.import_shift_warnings.push(err);
+            return;
+        }
+    }
+    checker.unify(left, right, span);
+}
+
 fn infer_binary(
     checker: &mut typeck.TypeChecker,
     bin_op: common.BinOp,
@@ -1122,6 +1158,8 @@ fn infer_binary(
     // Unify operand types for most operators (except pipe, which has different semantics)
     match bin_op {
         common.BinOp.Pipe => {}
+        common.BinOp.Shl => { unify_shift(checker, left_ty, right_ty, span); }
+        common.BinOp.Shr => { unify_shift(checker, left_ty, right_ty, span); }
         _ => { checker.unify(left_ty, right_ty, span); }
     }
 
@@ -1954,7 +1992,7 @@ fn infer_method_call(
             } else {
                 // Method not found - report error with type context
                 let mut note = common.make_string("no method found on type `");
-                let recv_name = format_ty_for_error(checker, resolved_receiver);
+                let recv_name = format_ty_for_error(&*checker, resolved_receiver);
                 note.push_str(recv_name.as_str());
                 note.push('`');
                 checker.error_with_note(typeck.TypeErrorKind.NoSuchMethod, span, note);
@@ -2159,7 +2197,7 @@ fn enforce_eq_operand_partial_eq(
             );
             if !checker.type_implements_trait(resolved, &eq_tref) {
                 let mut note = common.make_string("type `");
-                let ty_str = format_ty_for_error(checker, resolved);
+                let ty_str = format_ty_for_error(&*checker, resolved);
                 note.push_str(ty_str.as_str());
                 note.push_str("` does not implement `PartialEq`; add `#[derive(PartialEq)]` to the type or write `impl PartialEq for <T> { fn eq(self: &Self, other: &Self) -> bool { ... } }`");
                 checker.error_with_note(
@@ -2298,7 +2336,7 @@ fn infer_field(
                         }
                         Option.None => {
                             let mut note = common.make_string("no field with this name on type `");
-                            let type_name = format_ty_for_error(checker, resolved_base);
+                            let type_name = format_ty_for_error(&*checker, resolved_base);
                             note.push_str(type_name.as_str());
                             note.push('`');
                             checker.error_with_note(typeck.TypeErrorKind.NoSuchField, span, note);
@@ -3827,7 +3865,7 @@ fn infer_closure(
         }
     }
     let mut has_linear_capture: bool = false;
-    check_linear_captures_in_expr(checker, body, &param_local_ids, &mut has_linear_capture);
+    check_linear_captures_in_expr(&*checker, body, &param_local_ids, &mut has_linear_capture);
 
     // Return closure type (captures environment unlike plain Fn)
     let interner = type_intern.type_interner();

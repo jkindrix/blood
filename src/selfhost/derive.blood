@@ -917,7 +917,7 @@ pub fn extract_derive_requests(
 
     for i in 0usize..attrs.len() {
         let attr = &attrs[i];
-        if !is_derive_attribute(ctx, attr) {
+        if !is_derive_attribute(&*ctx, attr) {
             continue;
         }
         match &attr.args {
@@ -2349,42 +2349,43 @@ pub fn expand_request(
     req: &DeriveRequest,
     ast_decl: &ast.Declaration,
 ) -> Option<ast.ImplBlock> {
-    let is_enum = target_is_enum(ctx, req.target_def);
+    let shared = &*ctx;
+    let is_enum = target_is_enum(shared, req.target_def);
     let result = match &req.kind {
         &DeriveKind.Hash => {
             if is_enum {
-                expand_hash_for_enum(ctx, spans, req)
+                expand_hash_for_enum(shared, spans, req)
             } else {
-                expand_hash_for_struct(ctx, spans, req)
+                expand_hash_for_struct(shared, spans, req)
             }
         }
         &DeriveKind.PartialEq => {
             if is_enum {
-                expand_partial_eq_for_enum(ctx, spans, req)
+                expand_partial_eq_for_enum(shared, spans, req)
             } else {
-                expand_partial_eq_for_struct(ctx, spans, req)
+                expand_partial_eq_for_struct(shared, spans, req)
             }
         }
         &DeriveKind.Eq => expand_eq_for_adt(spans, req),
         &DeriveKind.Clone => {
             if is_enum {
-                expand_clone_for_enum(ctx, spans, req)
+                expand_clone_for_enum(shared, spans, req)
             } else {
-                expand_clone_for_struct(ctx, spans, req)
+                expand_clone_for_struct(shared, spans, req)
             }
         }
         &DeriveKind.Default => {
             match ast_decl {
-                &ast.Declaration.Struct(ref s) => expand_default_for_struct(ctx, spans, req, s),
-                &ast.Declaration.Enum(ref e) => expand_default_for_enum(ctx, spans, req, e),
+                &ast.Declaration.Struct(ref s) => expand_default_for_struct(shared, spans, req, s),
+                &ast.Declaration.Enum(ref e) => expand_default_for_enum(shared, spans, req, e),
                 _ => Option.None,
             }
         }
         &DeriveKind.Debug => {
             if is_enum {
-                expand_debug_for_enum(ctx, spans, req)
+                expand_debug_for_enum(shared, spans, req)
             } else {
-                expand_debug_for_struct(ctx, spans, req)
+                expand_debug_for_struct(shared, spans, req)
             }
         }
     };

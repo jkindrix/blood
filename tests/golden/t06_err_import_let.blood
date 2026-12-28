@@ -1,0 +1,11 @@
+// COMPILE_FAIL: E0201
+// EXPECT: error[E0201]: type mismatch
+// EXPECT: import_bad_let.blood:3:18
+// EXPECT: expected `i32`
+// EXPECT: found `&str`
+// Issue #4: the same initializer must fail in a module and at the root.
+mod import_bad_let;
+
+fn main() -> i32 {
+    import_bad_let.g()
+}

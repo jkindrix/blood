@@ -285,6 +285,11 @@ pub struct TypeChecker {
     pub local_base: u32,
     /// Type errors collected during checking.
     pub errors: Vec<typeck_types.TypeError>,
+    /// Legacy mixed-width unsigned shifts in imported modules (issue #4).
+    pub import_shift_warnings: Vec<typeck_types.TypeError>,
+    /// Only phase 2b previously admitted ill-typed imports. Other phases
+    /// already diagnose errors even when their module index is non-zero.
+    pub checking_external_body: bool,
     /// Function signature info by DefId.index for O(1) lookup.
     pub fn_sigs: Vec<Option<typeck_info.FnSigInfo>>,
     /// Struct info by DefId.index for O(1) lookup.
@@ -496,6 +501,8 @@ impl TypeChecker {
             locals: Vec.new(),
             local_base: 0,
             errors: Vec.new(),
+            import_shift_warnings: Vec.new(),
+            checking_external_body: false,
             fn_sigs: Vec.new(),
             structs: Vec.new(),
             enums: Vec.new(),
@@ -585,6 +592,8 @@ impl TypeChecker {
             locals: Vec.new(),
             local_base: 0,
             errors: Vec.new(),
+            import_shift_warnings: Vec.new(),
+            checking_external_body: false,
             fn_sigs: Vec.new(),
             structs: Vec.new(),
             enums: Vec.new(),

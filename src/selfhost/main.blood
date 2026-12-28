@@ -45,6 +45,7 @@ mod typeck;
 mod typeck_driver;
 mod driver;
 mod reporter;
+mod check_json;
 mod source;
 mod build_cache;
 mod dump_mir;
@@ -103,6 +104,8 @@ pub struct Args {
     pub verbose: bool,
     /// Whether to enable colored output.
     pub colors: bool,
+    /// Emit machine-readable diagnostics for check only.
+    pub json: bool,
     /// Whether to print per-phase timing information.
     pub timings: bool,
     /// Whether to skip the build cache.
@@ -170,6 +173,7 @@ impl Args {
             output_file: Option.None,
             verbose: false,
             colors: true,
+            json: false,
             timings: false,
             no_cache: false,
             release: false,
@@ -207,6 +211,7 @@ impl Args {
             output_file: Option.None,
             verbose: false,
             colors: true,
+            json: false,
             timings: false,
             no_cache: false,
             release: false,
@@ -244,6 +249,7 @@ impl Args {
             output_file: Option.None,
             verbose: false,
             colors: true,
+            json: false,
             timings: false,
             no_cache: false,
             release: false,
@@ -288,7 +294,11 @@ pub fn main() -> i32 {
     // Parse command line arguments
     // Note: Without FFI for argument access, we use a stub
     let args = parse_args_stub();
-    common.set_timings(args.timings);
+    if args.json && args.command != Command.Check {
+        main_helpers.print_error("--json is only valid with check");
+        return 1;
+    }
+    common.set_timings(args.timings && !args.json);
 
     // Execute the command
     match &args.command {
@@ -338,12 +348,12 @@ fn run_check(args: &Args) -> i32 {
             let check_region = region_create(16777216, 53687091200);
             region_activate(check_region);
 
-            eprint_str("  Checking...");
+            if !args.json { eprint_str("  Checking..."); }
             let stdlib_path = resolve_stdlib_path(args);
             let result = driver.check_file(path.as_str(), stdlib_path);
             let check_elapsed = blood_clock_millis() - check_start;
-            eprint_str(" done\n");
-            if result.warnings.len() > 0 {
+            if !args.json { eprint_str(" done\n"); }
+            if !args.json && result.warnings.len() > 0 {
                 let warn_read = source.read_file(path.as_str());
                 let warn_content = match &warn_read.content {
                     &Option.Some(ref c) => c.as_str(),
@@ -358,14 +368,16 @@ fn run_check(args: &Args) -> i32 {
                 common.eprint_wrap_usize("warning: ", result.warnings.len(), " type error(s) in imported modules reported as warnings (issue #4); these will become errors\n");
             }
 
-            let exit_code = if result.success {
+            if args.json {
+                let document = check_json.format(path.as_str(), result.success, &result.errors, &result.warnings);
+                println_str(document.as_str());
+            } else if result.success {
                 main_helpers.print_success("Check passed");
                 if args.timings {
                     print_str("\nTimings:\n");
                     print_str("  Check total          ");
                     print_timing_ms(check_elapsed);
                 }
-                0
             } else {
                 // Read the source content for error reporting
                 let read_result = source.read_file(path.as_str());
@@ -377,8 +389,8 @@ fn run_check(args: &Args) -> i32 {
                 let error_reporter = reporter.ErrorReporter.new(content, path.as_str());
                 let formatted = error_reporter.format_errors(&result.errors);
                 eprint_str(formatted.as_str());
-                1
-            };
+            }
+            let exit_code = if result.success { 0 } else { 1 };
 
             // Bulk-free all front-end data
             region_deactivate();
@@ -387,7 +399,12 @@ fn run_check(args: &Args) -> i32 {
             exit_code
         }
         &Option.None => {
-            main_helpers.print_error("No source file specified");
+            if args.json {
+                let document = check_json.missing_input();
+                println_str(document.as_str());
+            } else {
+                main_helpers.print_error("No source file specified");
+            }
             1
         }
     }
@@ -851,6 +868,7 @@ fn run_help(_args: &Args) -> i32 {
     help.push_str("    -o <file>          Output file path\n");
     help.push_str("    -v                 Verbose output\n");
     help.push_str("    --no-color         Disable colored output\n");
+    help.push_str("    --json             Emit diagnostics as JSON on stdout (check only)\n");
     help.push_str("    --timings          Print per-phase timing\n");
     help.push_str("    --mem-profile      Print per-phase memory diagnostics\n");
     help.push_str("    --alloc-profile    Print per-module allocation breakdown\n");
@@ -1546,6 +1564,7 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
     // Parse command
     let cmd = &argv[1];
     args.command = parse_command(cmd);
+    args.json = cmd.as_str() == "--json"; // Reject a misplaced flag rather than showing help.
 
     // Parse remaining arguments
     let mut i: usize = 2;
@@ -1566,6 +1585,8 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
                 args.verbose = true;
             } else if arg.as_str() == "--no-color" {
                 args.colors = false;
+            } else if arg.as_str() == "--json" {
+                args.json = true;
             } else if arg.as_str() == "--timings" {
                 args.timings = true;
             } else if arg.as_str() == "--no-cache" {

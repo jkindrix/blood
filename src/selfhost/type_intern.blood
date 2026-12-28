@@ -271,7 +271,7 @@ pub enum InternedTypeKind {
 fn hash_mix(h: u64, val: u64) -> u64 {
     let mut state: u64 = h;
     for i in 0u32..8 {
-        state = state ^ ((val >> (i * 8)) & 255);
+        state = state ^ ((val >> ((i * 8) as u64)) & 255);
         state *= 1099511628211;
     }
     state
