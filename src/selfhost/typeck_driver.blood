@@ -454,9 +454,7 @@ pub struct TypeCheckResult {
     pub success: bool,
     /// Type errors encountered.
     pub errors: Vec<typeck.TypeError>,
-    /// Errors found in imported module bodies (Phase 2b) other than arity
-    /// mismatches. Reported as warnings, not errors, until the remaining
-    /// sites are fixed (issue #4).
+    /// Mixed-width unsigned shifts in imported bodies (issue #4).
     pub module_warnings: Vec<typeck.TypeError>,
     /// The substitution table from type inference.
     /// Contains resolved type variables that must be applied during MIR lowering.
@@ -817,7 +815,7 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     // Phase 1f: Build iterator-next table for for-in loop desugaring
     build_and_cache_iter_next_table(&mut checker, &result.interner);
 
-    // Phase 2: Type check main file bodies (determines success/failure).
+    // Phase 2: Type check main file bodies.
     //
     // Perf diagnostics (Rev 4 instrumentation — permanent):
     // track per-body time to expose outliers during future typeck regressions.
@@ -868,8 +866,6 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     }
     let t_p2_ms = blood_clock_millis() - t_p2_start;
 
-    // Capture main-file error count before checking external bodies.
-    let main_error_count = checker.errors.len();
     let t_p2b_start = blood_clock_millis();
     // Per-body Phase 2b diagnostics (matches Phase 2 pattern).
     let mut p2b_max_body_ms: u64 = 0;
@@ -879,13 +875,12 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
     let mut p2b_total_check_ms: u64 = 0;
     let mut p2b_body_count: usize = 0;
 
-    // Phase 2b: Type check external module bodies to record method resolutions.
-    // These bodies are MIR-lowered and code-generated, so their method calls
-    // must be resolved. Errors from external bodies are discarded since each
-    // module is authoritative only when compiled as the main file.
+    // Phase 2b: Check external bodies before MIR lowering and code generation.
+    // Keep their errors, including the originating module index and notes.
     // Unchanged modules (whose codegen is also skipped) can be skipped here —
     // their cached .o files contain the correct code, and their method/field
     // resolutions are not needed when MIR lowering also skips them.
+    checker.checking_external_body = true;
     let mut j: usize = body_limit;
     while j < result.bodies.len() {
         let body_entry = &result.bodies[j];
@@ -934,64 +929,8 @@ pub fn check_lower_result(result: &hir_lower_ctx.LowerResult, skip_modules: &Vec
         common.eprint_wrap_usize("", p2b_very_slow_body_count, "\n");
     }
 
-    // NEW-4: Keep ONLY ArityMismatch errors from Phase 2b; discard the rest.
-    //
-    // Phase 2b's original rationale (see comment above) was that external
-    // module bodies "may have unresolved cross-module paths that produce
-    // false errors." That's true for most error classes — unresolved names,
-    // type mismatches, missing methods, etc. can all be spurious when the
-    // scope for an external module isn't fully established as it would be
-    // if the module were compiled as the main file.
-    //
-    // Arity mismatches are the exception. The arity check in infer_call
-    // (typeck_expr.blood:1252) only fires when the callee has already
-    // resolved to a concrete Fn type — and that resolution requires the
-    // callee's signature to be registered correctly. If it resolved, the
-    // param count is authoritative, and an arg-count mismatch is a genuine
-    // bug regardless of whether the surrounding scope is fully populated.
-    //
-    // So we keep arity errors as errors and report everything else as a
-    // warning (issue #4: these used to be dropped silently, which hid real
-    // type errors in imported modules). This catches the bug class NEW-4 was tracking (silent wrong-arity calls that slipped
-    // through to codegen and emitted invalid LLVM IR, e.g. fd43ec7's
-    // rt_blood_register_allocation(addr, size, 2) call to a 2-arg function)
-    // without the scope expansion that would require fixing the error
-    // reporter to handle multi-module spans and fixing Phase 2b's scope
-    // handling for all other error classes.
-    let mut stashed_arity: Vec<typeck_types.TypeError> = Vec.new();
-    let mut stashed_warnings: Vec<typeck_types.TypeError> = Vec.new();
-    while checker.errors.len() > main_error_count {
-        match checker.errors.pop() {
-            Option.Some(err) => {
-                let is_arity = match &err.kind {
-                    &typeck_types.TypeErrorKind.ArityMismatch => true,
-                    _ => false,
-                };
-                if is_arity {
-                    stashed_arity.push(err);
-                } else {
-                    stashed_warnings.push(err);
-                }
-            }
-            Option.None => {}
-        }
-    }
-    // Popped in reverse; restore source order.
-    let mut module_warnings: Vec<typeck_types.TypeError> = Vec.new();
-    while stashed_warnings.len() > 0 {
-        match stashed_warnings.pop() {
-            Option.Some(err) => { module_warnings.push(err); }
-            Option.None => {}
-        }
-    }
-    while stashed_arity.len() > 0 {
-        match stashed_arity.pop() {
-            Option.Some(err) => {
-                checker.errors.push(err);
-            }
-            Option.None => {}
-        }
-    }
+    checker.checking_external_body = false;
+    let module_warnings = checker.import_shift_warnings;
     // Later checks are not tied to one body; attribute them to the root file.
     checker.current_module_index = 0;
     let t_p2b_ms = blood_clock_millis() - t_p2b_start;
@@ -3120,7 +3059,7 @@ fn check_body(checker: &mut typeck.TypeChecker, body: &hir_expr.Body, return_ty:
                 // The fallback remains as a safety net for edge cases the fix
                 // doesn't cover — it's preferable to a silent ICE.
                 @unsafe { NUMERIC_DEFAULT_FIRES += 1; }
-                let default_ty = if is_float_infer_id(checker, raw_id) {
+                let default_ty = if is_float_infer_id(&checker.float_infer_ids, raw_id) {
                     @unsafe { NUMERIC_DEFAULT_FIRES_FLOAT += 1; }
                     type_intern.CommonTypes.f64_ty()
                 } else {
@@ -3204,9 +3143,9 @@ fn get_fn_generic_status(checker: &mut typeck.TypeChecker) -> i32 {
 }
 
 /// Checks if a numeric inference variable originated from a float literal.
-fn is_float_infer_id(checker: &typeck.TypeChecker, raw_id: u32) -> bool {
-    for i in 0usize..checker.float_infer_ids.len() {
-        if checker.float_infer_ids[i] == raw_id {
+fn is_float_infer_id(float_infer_ids: &Vec<u32>, raw_id: u32) -> bool {
+    for i in 0usize..float_infer_ids.len() {
+        if float_infer_ids[i] == raw_id {
             return true;
         }
     }

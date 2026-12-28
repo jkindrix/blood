@@ -657,7 +657,7 @@ fn lower_path_expr(ctx: &mut hir_lower_ctx.LoweringCtx, path: &ast.ExprPath, spa
         }
 
         // Not found — try to suggest a similar name
-        let suggestion = find_name_suggestion(ctx, attempted_str.as_str());
+        let suggestion = find_name_suggestion(&*ctx, attempted_str.as_str());
         if suggestion.len() > 0 {
             let mut msg = common.make_string("undefined name `");
             msg.push_str(attempted_str.as_str());

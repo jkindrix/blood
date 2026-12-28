@@ -1,0 +1,13 @@
+// COMPILE_FAIL: E0201
+// EXPECT: error[E0201]: type mismatch
+// EXPECT: import_bad_body.blood:5:18
+// EXPECT: import_bad_body.blood:8:31
+// EXPECT: error[E0236]: non-exhaustive patterns
+// EXPECT: import_bad_body.blood:13:5
+// Check uncalled functions in a transitive import, including a non-E0201 error.
+mod import_indirect;
+
+fn main() -> i32 {
+    println_int(import_indirect.answer());
+    0
+}
