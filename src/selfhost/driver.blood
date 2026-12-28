@@ -292,7 +292,7 @@ impl Compiler {
             let body_id = body_entry.body_id;
 
             // Find the Item for this body to get name and return type
-            let fn_info = find_fn_for_body(&lower_result.items, body_id);
+            let fn_info = find_fn_for_lowering(&lower_result.items, body_id, hir_body.expr.ty);
 
             // Get return type from function signature, or default to unit
             let return_ty = match &fn_info {
@@ -595,7 +595,7 @@ impl Compiler {
         let mut safety_errors: Vec<error.CompileError> = Vec.new();
         for bi in 0usize..lower_result.bodies.len() {
             let body_entry = &lower_result.bodies[bi];
-            let fn_info = find_fn_for_body(&lower_result.items, body_entry.body_id);
+            let fn_info = find_fn_for_lowering(&lower_result.items, body_entry.body_id, body_entry.body.expr.ty);
             let return_ty = match &fn_info {
                 &Option.Some(ref info) => type_intern.TyId.new(info.return_ty.index),
                 &Option.None => type_intern.CommonTypes.unit(),
@@ -1331,10 +1331,20 @@ pub struct FnInfo {
     pub span: common.Span,
 }
 
-/// Finds the function Item that corresponds to a given BodyId.
+/// Name registration only needs the symbol and DefId, not an inferred result.
 pub fn find_fn_for_body(
     items: &Vec<hir_lower_ctx.ItemEntry>,
     target_body_id: hir_def.BodyId,
+) -> Option<FnInfo> {
+    find_fn_for_lowering(items, target_body_id, type_intern.CommonTypes.unit())
+}
+
+/// Handler return clauses have no declared signature. MIR resolves their
+/// expression type through the same substitutions as the body parameters.
+pub fn find_fn_for_lowering(
+    items: &Vec<hir_lower_ctx.ItemEntry>,
+    target_body_id: hir_def.BodyId,
+    body_ty: type_intern.TyId,
 ) -> Option<FnInfo> {
     for i in 0usize..items.len() {
         let entry = &items[i];
@@ -1471,7 +1481,7 @@ pub fn find_fn_for_body(
                                 def_id: ret_clause.def_id,
                                 name: ret_clause.param_name.symbol,
                                 name_span: ret_clause.param_name.span,
-                                return_ty: type_intern.CommonTypes.unit(),
+                                return_ty: body_ty,
                                 span: ret_clause.param_name.span,
                             });
                         }

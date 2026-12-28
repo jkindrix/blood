@@ -1,0 +1,16 @@
+// The handled result fixes the width of x before the literal 0 defaults.
+// EXPECT: 9
+
+effect Read { op read() -> i64; }
+
+deep handler Choose for Read {
+    return(x) { if x == 0 { 7i64 } else { 9i64 } }
+    op read() { resume(8589934592i64) }
+}
+
+fn main() -> i32 {
+    let choice: i64 = with Choose {} handle { perform Read.read() };
+    println_int(choice as i32);
+    if choice != 9i64 { return 1; }
+    0
+}

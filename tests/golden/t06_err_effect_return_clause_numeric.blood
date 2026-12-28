@@ -1,0 +1,14 @@
+// COMPILE_FAIL: inferring x may fix a float literal's width, not turn it into i32
+// EXPECT: type mismatch
+
+effect Read { op read() -> i32; }
+
+deep handler Plus for Read {
+    return(x) { x + 1.0 }
+    op read() { resume(2) }
+}
+
+fn main() -> i32 {
+    let got: i32 = with Plus {} handle { perform Read.read() };
+    0
+}

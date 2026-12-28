@@ -1,0 +1,14 @@
+// COMPILE_FAIL: a clause constrained to i32 cannot consume an i64 body
+// EXPECT: type mismatch
+
+effect Read { op read() -> i64; }
+
+deep handler Choose for Read {
+    return(x) { if x == 0i32 { 7i64 } else { 9i64 } }
+    op read() { resume(8589934592i64) }
+}
+
+fn main() -> i32 {
+    let choice: i64 = with Choose {} handle { perform Read.read() };
+    0
+}

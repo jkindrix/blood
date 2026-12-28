@@ -1,0 +1,15 @@
+// COMPILE_FAIL: the stateful handler returns bool, not the requested i32
+// EXPECT: type mismatch
+
+effect Read { op read() -> i32; }
+
+deep handler Matches for Read {
+    let expected: i32
+    return(x) { x == expected }
+    op read() { resume(7) }
+}
+
+fn main() -> i32 {
+    let wrong: i32 = with Matches { expected: 7 } handle { perform Read.read() };
+    0
+}

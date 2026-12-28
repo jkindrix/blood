@@ -1,0 +1,37 @@
+// Both exits of the return clause must publish mutations before finally.
+// EXPECT: 6
+// EXPECT: 11
+// EXPECT: 9
+// EXPECT: 21
+// EXPECT: 6
+// EXPECT: 12
+
+effect Read { op read() -> i32; }
+
+deep handler Sum for Read {
+    let mut total: i32
+    let mut count: i32
+
+    return(x) {
+        total += 1;
+        count += 1;
+        if x == 0 { return total; }
+        total + x
+    }
+
+    finally {
+        println_int(total);
+        println_int(count);
+    }
+
+    op read() { resume(3) }
+}
+
+fn main() -> i32 {
+    let early: i32 = with Sum { total: 5, count: 10 } handle { perform Read.read(); 0 };
+    let late: i32 = with Sum { total: 8, count: 20 } handle { perform Read.read() };
+    println_int(early);
+    println_int(late);
+    if early != 6 || late != 12 { return 1; }
+    0
+}

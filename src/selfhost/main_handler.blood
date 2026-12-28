@@ -56,7 +56,8 @@ pub struct HandlerReturnInfo {
     handler_def_id: u32,
     /// The effect's DefId.
     effect_def_id: u32,
-    /// The body DefId of the return clause (BodyId.index used as DefId).
+    /// BodyId keys the worklist's names; DefId keys the compiled signatures.
+    body_id: u32,
     body_def_id: u32,
     /// Whether this handler has an explicit return clause body.
     has_body: bool,
@@ -72,8 +73,6 @@ pub struct HandlerReturnInfo {
     literal_value: i64,
     /// Number of state fields in the handler.
     state_field_count: u32,
-    /// TyId indices of handler state fields (for kind=2 general wrapper call generation).
-    state_field_ty_ids: Vec<u32>,
 }
 
 /// Information about a handler's finally clause.
@@ -106,7 +105,7 @@ pub struct HandlerInfo {
 /// kind values:
 ///   0 = identity: return(x) { x }
 ///   1 = state field: return(x) { state_field }
-///   2 = general (calls compiled body, returns result unchanged)
+///   2 = general (calls compiled body, returns its value)
 ///   3 = add result + state field: return(x) { x + state_field }
 ///   4 = add result + literal: return(x) { x + N }
 ///   5 = sub result - state field: return(x) { x - state_field }
@@ -142,8 +141,8 @@ fn classify_return_clause(
             return classify_leaf_expr(&body.expr, state_count);
         }
     }
-    // Body not found — treat as identity
-    ReturnClauseKind { kind: 0, field_index: 0, literal_value: 0 }
+    // Let the general wrapper report a missing body rather than skip it.
+    ReturnClauseKind { kind: 2, field_index: 0, literal_value: 0 }
 }
 
 /// Classifies a local reference expression for return clause analysis.
@@ -944,12 +943,6 @@ pub fn collect_handler_info(
                 let state_count = handler_def.state.len() as u32;
                 ctx.register_handler_state_count(handler_def_id, state_count);
 
-                // Collect state field TyId indices for kind=2 wrapper call generation.
-                let mut field_ty_ids: Vec<u32> = Vec.new();
-                for si in 0usize..handler_def.state.len() {
-                    field_ty_ids.push(handler_def.state[si].ty.index);
-                }
-
                 // Collect return clause info
                 // Handlers without an explicit return clause get body_def_id=0
                 // which signals "identity return" (return body result unchanged)
@@ -958,6 +951,13 @@ pub fn collect_handler_info(
                     &Option.Some(ref ret_clause) => {
                         // Classify the return clause by inspecting the HIR body expression.
                         let ret_kind = classify_return_clause(bodies, ret_clause.body_id.index, state_count);
+                        // Stateful general clauses use the existing handler-body
+                        // ABI. It aliases field zero and writes back the other
+                        // fields on every MIR Return, including explicit exits.
+                        // No operation/effect entry: this is not a resumable op.
+                        if ret_kind.kind == 2 && state_count > 0 {
+                            ctx.register_handler_op_body(ret_clause.def_id.index, state_count);
+                        }
                         let mut field_slot: u64 = 0;
                         for si in 0usize..handler_def.state.len() {
                             if (si as u32) < ret_kind.field_index {
@@ -969,14 +969,14 @@ pub fn collect_handler_info(
                             handler_name: handler_name.clone(),
                             handler_def_id,
                             effect_def_id,
-                            body_def_id: ret_clause.body_id.index,
+                            body_id: ret_clause.body_id.index,
+                            body_def_id: ret_clause.def_id.index,
                             has_body: true,
                             return_kind: ret_kind.kind,
                             state_field_index: ret_kind.field_index,
                             state_field_slot: field_slot as u32,
                             literal_value: ret_kind.literal_value,
                             state_field_count: state_count,
-                            state_field_ty_ids: field_ty_ids,
                         });
                     }
                     &Option.None => {
@@ -987,6 +987,7 @@ pub fn collect_handler_info(
                             handler_name: id_name,
                             handler_def_id,
                             effect_def_id,
+                            body_id: 0,
                             body_def_id: 0,
                             has_body: false,
                             return_kind: 0,
@@ -994,7 +995,6 @@ pub fn collect_handler_info(
                             state_field_slot: 0,
                             literal_value: 0,
                             state_field_count: state_count,
-                            state_field_ty_ids: field_ty_ids,
                         });
                     }
                 }
@@ -1477,10 +1477,20 @@ pub fn generate_handler_wrappers(
         ir.push_str("(i64 %result, ptr %state) {\n");
         ir.push_str("entry:\n");
 
-        if ret_info.return_kind == 0 {
+        // Arithmetic and field shortcuts below implement i32 operations only.
+        // For any other width use the checked body, including when a wide
+        // state-only result is discarded and no caller destination exposes it.
+        let kind = if ret_info.return_kind == 0 || ret_info.return_kind == 2 {
+            ret_info.return_kind
+        } else if supports_i32_return(&*ctx, ret_info) {
+            ret_info.return_kind
+        } else {
+            2u32
+        };
+        if kind == 0 {
             // Identity: return(x) { x } — just return the result unchanged
             ir.push_str("  ret i64 %result\n");
-        } else if ret_info.return_kind == 1 {
+        } else if kind == 1 {
             // State field: return(x) { total } — load state field from %state pointer
             // State shadow is a struct { i64, i64, ... } (one i64 per state field).
             // For single-field state, load directly from %state.
@@ -1499,7 +1509,7 @@ pub fn generate_handler_wrappers(
                 ir.push_str("  %ret_ext = sext i32 %state_val to i64\n");
                 ir.push_str("  ret i64 %ret_ext\n");
             }
-        } else if ret_info.return_kind == 3 {
+        } else if kind == 3 {
             // Add result + state field: return(x) { x + state_field }
             // Truncate result to i32, load state field as i32, add, extend back.
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
@@ -1514,7 +1524,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %sum = add i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %sum to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 4 {
+        } else if kind == 4 {
             // Add result + literal: return(x) { x + N }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             ir.push_str("  %sum = add i32 %res_i32, ");
@@ -1522,7 +1532,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("\n");
             ir.push_str("  %ret_ext = sext i32 %sum to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 5 {
+        } else if kind == 5 {
             // Sub result - state field: return(x) { x - state_field }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1536,7 +1546,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %diff = sub i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %diff to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 6 {
+        } else if kind == 6 {
             // Mul result * literal: return(x) { x * N }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             ir.push_str("  %prod = mul i32 %res_i32, ");
@@ -1544,7 +1554,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("\n");
             ir.push_str("  %ret_ext = sext i32 %prod to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 7 {
+        } else if kind == 7 {
             // Mul result * state field: return(x) { x * state_field }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1558,7 +1568,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %prod = mul i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %prod to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 8 {
+        } else if kind == 8 {
             // Div result / state field: return(x) { x / state_field }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1572,7 +1582,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %quot = sdiv i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %quot to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 9 {
+        } else if kind == 9 {
             // Div result / literal: return(x) { x / N }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             ir.push_str("  %quot = sdiv i32 %res_i32, ");
@@ -1580,7 +1590,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("\n");
             ir.push_str("  %ret_ext = sext i32 %quot to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 10 {
+        } else if kind == 10 {
             // Rem result % state field: return(x) { x % state_field }
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1600,7 +1610,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %rem_val = srem i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %rem_val to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 11 {
+        } else if kind == 11 {
             // BitAnd result & state field
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1614,7 +1624,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %and_val = and i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %and_val to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 12 {
+        } else if kind == 12 {
             // BitOr result | state field
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1628,7 +1638,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %or_val = or i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %or_val to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 13 {
+        } else if kind == 13 {
             // Shl result << state field
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1642,7 +1652,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %shl_val = shl i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %shl_val to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 14 {
+        } else if kind == 14 {
             // Shr result >> state field (arithmetic)
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1656,7 +1666,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %shr_val = ashr i32 %res_i32, %state_val\n");
             ir.push_str("  %ret_ext = sext i32 %shr_val to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
-        } else if ret_info.return_kind == 15 {
+        } else if kind == 15 {
             // BitXor result ^ state field
             ir.push_str("  %res_i32 = trunc i64 %result to i32\n");
             if ret_info.state_field_count == 1 {
@@ -1671,76 +1681,21 @@ pub fn generate_handler_wrappers(
             ir.push_str("  %ret_ext = sext i32 %xor_val to i64\n");
             ir.push_str("  ret i64 %ret_ext\n");
         } else {
-            // General case (return_kind == 2): call the compiled return clause body function.
-            // The body function takes state fields by value + result as i64.
-            // We load state fields from %state, call the body for side effects,
-            // and return %result.
-            // Look up body function name from the worklist's body_id→name mapping.
-            // This avoids the def_name collision where register_all_item_names
-            // overwrites the handler body's name with a real item name.
+            // Use the worklist name, not the item name (which may collide).
             let mut body_name: Option<String> = Option.None;
             for bni in 0usize..body_id_names.len() {
-                if body_id_names[bni].body_id == ret_info.body_def_id {
+                if body_id_names[bni].body_id == ret_info.body_id {
                     body_name = Option.Some(body_id_names[bni].fn_name.clone());
                 }
             }
             match &body_name {
                 &Option.Some(ref fn_name) => {
-                    // Load state fields from the state shadow pointer.
-                    // State shadow layout: [N x i64] where state fields are packed.
-                    let field_count = ret_info.state_field_ty_ids.len();
-                    let mut offset: u64 = 0;
-                    for fi in 0usize..field_count {
-                        let ty_id = type_intern.TyId.new(ret_info.state_field_ty_ids[fi]);
-                        let llvm_ty = codegen_size.type_to_llvm_with_ctx_id(ctx, ty_id);
-                        let ty_size = codegen_size.llvm_type_size(llvm_ty.as_str());
-                        // GEP to byte offset, then load
-                        if offset == 0 {
-                            ir.push_str("  %fld");
-                            push_usize(&mut ir, fi);
-                            ir.push_str(" = load ");
-                            ir.push_str(llvm_ty.as_str());
-                            ir.push_str(", ptr %state\n");
-                        } else {
-                            ir.push_str("  %fld_ptr");
-                            push_usize(&mut ir, fi);
-                            ir.push_str(" = getelementptr i8, ptr %state, i64 ");
-                            push_usize(&mut ir, offset as usize);
-                            ir.push_str("\n");
-                            ir.push_str("  %fld");
-                            push_usize(&mut ir, fi);
-                            ir.push_str(" = load ");
-                            ir.push_str(llvm_ty.as_str());
-                            ir.push_str(", ptr %fld_ptr");
-                            push_usize(&mut ir, fi);
-                            ir.push_str("\n");
-                        }
-                        // Advance offset, aligned to 8 bytes
-                        offset = offset + ((ty_size + 7) / 8) * 8;
-                    }
-                    // Build the call: i64 @body_fn(field0, field1, ..., i64 %result)
-                    ir.push_str("  %ret_val = call i64 @");
-                    ir.push_str(fn_name.as_str());
-                    ir.push_str("(");
-                    for ai in 0usize..field_count {
-                        if ai > 0 {
-                            ir.push_str(", ");
-                        }
-                        let ty_id = type_intern.TyId.new(ret_info.state_field_ty_ids[ai]);
-                        let llvm_ty = codegen_size.type_to_llvm_with_ctx_id(ctx, ty_id);
-                        ir.push_str(llvm_ty.as_str());
-                        ir.push_str(" %fld");
-                        push_usize(&mut ir, ai);
-                    }
-                    if field_count > 0 {
-                        ir.push_str(", ");
-                    }
-                    ir.push_str("i64 %result)\n");
-                    ir.push_str("  ret i64 %ret_val\n");
+                    emit_general_return(&mut ir, ctx, ret_info, fn_name.as_str());
                 }
                 &Option.None => {
-                    // Body function not found — fall back to identity
-                    ir.push_str("  ret i64 %result\n");
+                    ctx.codegen_error(codegen_ctx.CodegenErrorKind.FnLookupFailed,
+                        common.make_string("missing handler return clause body"));
+                    ir.push_str("  unreachable\n");
                 }
             }
         }
@@ -1767,7 +1722,7 @@ pub fn generate_handler_wrappers(
             ir.push_str("  ret void\n");
         } else {
             // Call the compiled finally clause body function.
-            // Body takes state fields by value (same as return clause kind=2).
+            // Reload the state shadow after the return clause writes it back.
             let body_name = ctx.lookup_def_name(fin_info.body_def_id);
             match &body_name {
                 &Option.Some(ref fn_name) => {
@@ -1959,6 +1914,174 @@ pub fn generate_handler_wrappers(
     ir
 }
 
+/// Only run an i32 shortcut when every operand it reads has that width.
+/// Otherwise use the compiled clause, which also checks for wide results.
+fn supports_i32_return(ctx: &codegen_ctx.CodegenCtx, info: &HandlerReturnInfo) -> bool {
+    match ctx.lookup_fn_ret_type(info.body_def_id) {
+        Option.Some(ty) => { if !str_eq(ty.as_str(), "i32") { return false; } }
+        Option.None => { return false; }
+    }
+    if info.return_kind != 1 {
+        match ctx.lookup_fn_param_type(info.body_def_id, info.state_field_count as usize) {
+            Option.Some(ty) => { if !str_eq(ty.as_str(), "i32") { return false; } }
+            Option.None => { return false; }
+        }
+    }
+    // Literal arithmetic reads no field.
+    if info.return_kind == 4 || info.return_kind == 6 || info.return_kind == 9 { return true; }
+    match ctx.lookup_fn_param_type(info.body_def_id, info.state_field_index as usize) {
+        Option.Some(ty) => str_eq(ty.as_str(), "i32"),
+        Option.None => false,
+    }
+}
+
+/// A parallel signature prepass also records the *logical* parameters
+/// (by-value fields, T). Select only the emitted (ptr, T, i64) -> i64 ABI.
+/// If the two layouts overlap and disagree about T, don't guess its width.
+fn stateful_return_input(ctx: &codegen_ctx.CodegenCtx, def_id: u32) -> Option<String> {
+    let mut found: Option<String> = Option.None;
+    for i in 0usize..ctx.fn_signatures.len() {
+        let sig = &ctx.fn_signatures[i];
+        if sig.def_id == def_id && sig.param_types.len() == 3
+            && str_eq(sig.return_type.as_str(), "i64") && str_eq(sig.param_types[0].as_str(), "ptr")
+            && str_eq(sig.param_types[2].as_str(), "i64") {
+            match &found {
+                &Option.Some(ref prev) => {
+                    if !str_eq(prev.as_str(), sig.param_types[1].as_str()) { return Option.None; }
+                }
+                &Option.None => { found = Option.Some(sig.param_types[1].clone()); }
+            }
+        }
+    }
+    found
+}
+
+/// A stateful general clause uses the op-body state pointer and writeback,
+/// with no continuation. Statement-free fallbacks and stateless clauses have
+/// ordinary typed signatures: (state fields by value, T) -> U.
+fn emit_general_return(ir: &mut String, ctx: &mut codegen_ctx.CodegenCtx, info: &HandlerReturnInfo, fn_name: &str) {
+    if ctx.is_handler_op_body(info.body_def_id) {
+        match stateful_return_input(&*ctx, info.body_def_id) {
+            Option.Some(ty) => {
+                codegen_size.reject_wide_continuation_value(ctx, ty.as_str(), "the value passed to this handler's `return` clause");
+                if !ctx.has_fatal_codegen_error {
+                    emit_return_body_call(ir, fn_name, "ptr %state, ", ty.as_str(), "i64", true);
+                    return;
+                }
+            }
+            Option.None => ctx.codegen_error(codegen_ctx.CodegenErrorKind.FnLookupFailed,
+                common.make_string("missing or ambiguous stateful return clause signature")),
+        }
+        ir.push_str("  unreachable\n");
+        return;
+    }
+    let field_count = info.state_field_count as usize;
+    let mut params: Vec<String> = Vec.new();
+    for pi in 0usize..(field_count + 1) {
+        match ctx.lookup_fn_param_type(info.body_def_id, pi) {
+            Option.Some(ty) => params.push(ty),
+            Option.None => {
+                ctx.codegen_error(codegen_ctx.CodegenErrorKind.FnLookupFailed,
+                    common.make_string("missing handler return clause parameter type"));
+                ir.push_str("  unreachable\n");
+                return;
+            }
+        }
+    }
+    let ret_ty = match ctx.lookup_fn_ret_type(info.body_def_id) {
+        Option.Some(ty) => ty,
+        Option.None => {
+            ctx.codegen_error(codegen_ctx.CodegenErrorKind.FnLookupFailed,
+                common.make_string("missing handler return clause result type"));
+            ir.push_str("  unreachable\n");
+            return;
+        }
+    };
+    let arg_ty = params[field_count].as_str();
+    // The caller may discard the result, so its destination alone cannot
+    // guard the actual value returned by the clause (#6).
+    codegen_size.reject_wide_continuation_value(ctx, arg_ty, "the value passed to this handler's `return` clause");
+    codegen_size.reject_wide_continuation_value(ctx, ret_ty.as_str(), "the result of this handler's `return` clause");
+    if ctx.has_fatal_codegen_error {
+        ir.push_str("  unreachable\n");
+        return;
+    }
+
+    // State stays in the shadow, in 8-byte slots, not in the result channel.
+    let mut state_args = String.new();
+    let mut slot: u64 = 0;
+    for fi in 0usize..field_count {
+        let ty = params[fi].as_str();
+        ir.push_str("  %fld_ptr");
+        push_usize(ir, fi);
+        ir.push_str(" = getelementptr i64, ptr %state, i64 ");
+        push_usize(ir, slot as usize);
+        ir.push_str("\n  %fld");
+        push_usize(ir, fi);
+        ir.push_str(" = load ");
+        ir.push_str(ty);
+        ir.push_str(", ptr %fld_ptr");
+        push_usize(ir, fi);
+        ir.push_str("\n");
+        slot += (codegen_size.llvm_type_size(ty) + 7) / 8;
+        state_args.push_str(ty);
+        state_args.push_str(" %fld");
+        push_usize(&mut state_args, fi);
+        state_args.push_str(", ");
+    }
+    emit_return_body_call(ir, fn_name, state_args.as_str(), arg_ty, ret_ty.as_str(), false);
+}
+
+fn emit_return_body_call(ir: &mut String, fn_name: &str, state_args: &str, arg_ty: &str, ret_ty: &str, handler_abi: bool) {
+    let arg = if str_eq(arg_ty, "i64") {
+        "%result"
+    } else if str_eq(arg_ty, "{}") {
+        "zeroinitializer"
+    } else if str_eq(arg_ty, "ptr") {
+        ir.push_str("  %result_arg = inttoptr i64 %result to ptr\n");
+        "%result_arg"
+    } else if str_eq(arg_ty, "i32") || str_eq(arg_ty, "i16") || str_eq(arg_ty, "i8") || str_eq(arg_ty, "i1") {
+        ir.push_str("  %result_arg = trunc i64 %result to ");
+        ir.push_str(arg_ty);
+        ir.push_str("\n");
+        "%result_arg"
+    } else {
+        // Inverse of widen_to_i64 for values carried as raw bits.
+        ir.push_str("  %result_slot = alloca i64\n  store i64 %result, ptr %result_slot\n  %result_arg = load ");
+        ir.push_str(arg_ty);
+        ir.push_str(", ptr %result_slot\n");
+        "%result_arg"
+    };
+    if str_eq(ret_ty, "void") {
+        ir.push_str("  call void @");
+    } else {
+        ir.push_str("  %ret_val = call ");
+        ir.push_str(ret_ty);
+        ir.push_str(" @");
+    }
+    ir.push_str(fn_name);
+    ir.push_str("(");
+    ir.push_str(state_args);
+    ir.push_str(arg_ty);
+    ir.push_str(" ");
+    ir.push_str(arg);
+    if handler_abi { ir.push_str(", i64 0"); }
+    ir.push_str(")\n");
+    // Signed integer results use the same extension as CallReturnClause
+    // and the specialized return wrappers (EFFECTS_CODEGEN §9.3).
+    let widened = if str_eq(ret_ty, "i32") || str_eq(ret_ty, "i16") || str_eq(ret_ty, "i8") {
+        ir.push_str("  %ret_val_wide = sext ");
+        ir.push_str(ret_ty);
+        ir.push_str(" %ret_val to i64\n");
+        common.make_string("%ret_val_wide")
+    } else {
+        widen_to_i64(ir, "ret_val", ret_ty)
+    };
+    ir.push_str("  ret i64 ");
+    ir.push_str(widened.as_str());
+    ir.push_str("\n");
+}
+
 /// Emits resume logic for a handler op wrapper.
 /// If cont == 0, returns resume_val directly (tail-resumptive).
 /// Otherwise, calls blood_continuation_resume_with_regions and returns its result.
@@ -2022,10 +2145,13 @@ pub fn widen_to_i64(ir: &mut String, val_name: &str, ty: &str) -> String {
         return common.make_string("0");
     }
     // For aggregate types (struct, tuple, etc.): reinterpret bits as i64.
-    // Store the struct to an i64-sized alloca, then load as i64.
+    // Initialize the unused bytes for values narrower than the slot.
     ir.push_str("  %");
     ir.push_str(val_name);
     ir.push_str("_alloca = alloca i64\n");
+    ir.push_str("  store i64 0, ptr %");
+    ir.push_str(val_name);
+    ir.push_str("_alloca, align 8\n");
     ir.push_str("  store ");
     ir.push_str(ty);
     ir.push_str(" %");

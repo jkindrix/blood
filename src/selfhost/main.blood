@@ -1791,7 +1791,7 @@ fn build_codegen_worklist(
         let body_entry = &lower_result.bodies[body_idx];
         let body_id = body_entry.body_id;
 
-        let fn_info = driver.find_fn_for_body(&lower_result.items, body_id);
+        let fn_info = driver.find_fn_for_lowering(&lower_result.items, body_id, body_entry.body.expr.ty);
 
         let return_ty = match &fn_info {
             &Option.Some(ref info) => type_intern.TyId.new(info.return_ty.index),

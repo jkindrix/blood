@@ -2824,7 +2824,12 @@ fn infer_cast(
     // BinaryOp results too eagerly silently miscompiles const-generic bodies.
     let expr_is_bindable_source = match &expr.kind {
         &hir_expr.ExprKind.Literal(_) => true,
-        &hir_expr.ExprKind.Local(_) => true,
+        // Unlike a literal-backed local, `x` in `return(x) { x as U }`
+        // gets its type from the handled expression, not the cast target.
+        &hir_expr.ExprKind.Local(_) => match &checker.current_handler_input {
+            &Option.Some(input) => checker.resolve(input).index != resolved_src.index,
+            &Option.None => true,
+        },
         _ => false,
     };
     if expr_is_bindable_source {
@@ -3090,6 +3095,17 @@ fn check_dyn_trait_object_safety(
             }
         }
         &Option.None => {}
+    }
+}
+
+/// A use of a handler may constrain an unsuffixed literal's width only.
+pub fn handler_literal_fits(ty: type_intern.TyId, float: bool) -> bool {
+    match type_intern.type_interner().get(ty) {
+        &type_intern.InternedTypeKind.Primitive(prim) => {
+            let is_float = ty.index == type_intern.CommonTypes.f32_ty().index || ty.index == type_intern.CommonTypes.f64_ty().index;
+            is_numeric_primitive(prim) && float == is_float
+        }
+        _ => false,
     }
 }
 
@@ -3998,7 +4014,7 @@ fn infer_with_handle(
     let resolved_handler = checker.resolve(handler_ty);
     let mut is_deep = false;
     let mut pushed_effect: bool = false;
-    let mut has_transforming_return = false;
+    let mut return_sig: Option<u32> = Option.None;
     match type_intern.get_adt_def_id(resolved_handler) {
         Option.Some(def_id) => {
             match checker.handler_kind_hash.get(def_id.index as u64) {
@@ -4009,10 +4025,7 @@ fn infer_with_handle(
                 }
                 Option.None => {}
             }
-            match checker.handler_transforming_return_hash.get(def_id.index as u64) {
-                Option.Some(_) => { has_transforming_return = true; }
-                Option.None => {}
-            }
+            return_sig = checker.handler_return_hash.get(def_id.index as u64);
             // Push handled effect onto available_effects for effect-row dispatch
             match checker.handler_effect_hash.get(def_id.index as u64) {
                 Option.Some(effect_def_id) => {
@@ -4052,13 +4065,30 @@ fn infer_with_handle(
         checker.available_effect_type_args.pop();
     }
 
-    // When the handler has a transforming return clause (state fields + return clause),
-    // the expression type is determined by the return clause, not the body.
-    // Return a fresh inference variable so the binding context determines the type.
-    if has_transforming_return {
-        checker.fresh_infer()
-    } else {
-        body_ty
+    // T-Handle: e : T and return : T -> U imply with h handle e : U.
+    // A single compiled clause cannot accept incompatible instantiations.
+    match return_sig {
+        Option.Some(idx) => {
+            let si = idx as usize;
+            match &checker.handler_returns[si].input {
+                &Option.Some(param) => {
+                    // A final `perform ...;` has no value after resumption.
+                    // Its statement type is !, which cannot be an LLVM argument.
+                    let input = if body_ty.index == type_intern.CommonTypes.never().index {
+                        type_intern.CommonTypes.unit()
+                    } else {
+                        body_ty
+                    };
+                    if !checker.try_unify(input, param, span) {
+                        report_type_mismatch(checker, param, input, span);
+                    }
+                }
+                &Option.None => {} // direct state projection
+            }
+            checker.queue_handler_numbers(si);
+            checker.resolve(checker.handler_returns[si].output)
+        }
+        Option.None => body_ty, // implicit or explicit identity
     }
 }
 
