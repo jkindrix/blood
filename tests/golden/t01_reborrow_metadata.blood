@@ -1,0 +1,16 @@
+// EXPECT: 3
+// EXPECT: 7
+// EXPECT: 5
+fn pass(p: &[i32]) -> &[i32] { &*p }
+fn first(p: &[i32; 2]) -> &i32 { &(&*p)[0] }
+fn main() -> i32 {
+    let a = [5i32, 6i32, 7i32];
+    let s: &[i32] = &a;
+    let t = pass(s);
+    println_int(t.len() as i32);
+    if t.len() != 3 { return 1; }
+    println_int(t[2]);
+    let b = [5i32,6i32];
+    println_int(*first(&b));
+    0
+}

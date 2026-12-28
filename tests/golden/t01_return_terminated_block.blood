@@ -1,0 +1,15 @@
+// EXPECT: 42
+// A trailing semicolon must not synthesize a write of unit after a return.
+fn pass(value: &i32) -> &i32 {
+    return value;
+}
+
+fn answer() -> i32 {
+    return 42;
+}
+
+fn main() -> i32 {
+    let n = answer();
+    println_int(*pass(&n));
+    0
+}

@@ -1,0 +1,19 @@
+// EXPECT: 8
+// EXPECT: 9
+// EXPECT: 9
+fn indexed(a: &[i32; 2]) -> &i32 { &a[0] }
+fn reborrow(p: &i32) -> &i32 { &*p }
+fn last_write(p: &i32) -> &i32 {
+    let x: i32 = 7;
+    let mut alias = &x;
+    alias = p;
+    alias
+}
+fn main() -> i32 {
+    let xs: [i32; 2] = [8,9];
+    let n: i32 = 9;
+    println_int(*indexed(&xs));
+    println_int(*reborrow(&n));
+    println_int(*last_write(&n));
+    0
+}

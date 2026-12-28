@@ -1,0 +1,10 @@
+// COMPILE_FAIL: E0503
+// EXPECT: t06_err_return_ref_multiple.blood:7:
+// EXPECT: t06_err_return_ref_multiple.blood:8:
+fn either(c: bool) -> &i32 {
+    let x: i32 = 7;
+    let y: i32 = 8;
+    if c { return &x; }
+    return &y;
+}
+fn main() -> i32 { 0 }

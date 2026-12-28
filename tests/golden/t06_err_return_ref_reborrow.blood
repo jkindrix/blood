@@ -1,0 +1,4 @@
+// COMPILE_FAIL: E0503
+// EXPECT: error[E0503]: cannot return reference to local variable
+fn bad() -> &i32 { let x = 3i32; let r = &x; &*r }
+fn main() -> i32 { 0 }

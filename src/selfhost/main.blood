@@ -2165,6 +2165,17 @@ deep handler MirErrorPrinter for validate_mir.MirDiagnostic {
     }
 }
 
+/// Report a user error before emitting code. This runs on the main thread,
+/// including the signature prepass that precedes parallel code generation.
+fn report_local_return(body: &mir_body.MirBody, names: &Vec<String>, module_index: u32,
+                       root_source: &str, root_path: &str) -> bool {
+    let mut errors: Vec<error.CompileError> = Vec.new();
+    driver.collect_return_errors(body, names, module_index, &mut errors);
+    if errors.len() == 0 { return false; }
+    report_phase_errors(root_source, root_path, &errors);
+    true
+}
+
 /// Processes functions sequentially with per-function MIR regions for memory efficiency.
 /// Returns collected mono_requests and next_mono_def_id for const-generic monomorphization.
 fn codegen_pass2(
@@ -2181,6 +2192,8 @@ fn codegen_pass2(
     next_mono_def_id_in: u32,
     type_generic_fn_set: &Vec<u32>,
     type_generic_calls: &Vec<common.TypeGenericCallInfo>,
+    root_source: &str,
+    root_path: &str,
 ) -> CodegenPass2Result {
     let mut all_mono_requests: Vec<mir_lower_ctx.MonoRequest> = Vec.new();
     let mut next_mono_def_id: u32 = next_mono_def_id_in;
@@ -2278,6 +2291,13 @@ fn codegen_pass2(
                     driver.clone_u32_vec(&lower_result.frozen_new_def_ids),
                 );
                 region_deactivate();
+                if report_local_return(&mir_result.body, &lower_result.module_names, work.module_index, root_source, root_path) {
+                    region_destroy(mir_region_sigs);
+                    return CodegenPass2Result {
+                        mono_requests: all_mono_requests, next_mono_def_id: next_mono_def_id,
+                        fn_temp_region: 0 as u64, mir_lowering_errors: 1,
+                    };
+                }
                 // Extract signature from MIR body locals
                 let mir_body = &mir_result.body;
                 let param_end: usize = 1 + (mir_body.param_count as usize);
@@ -2879,158 +2899,14 @@ fn codegen_pass2(
             }
         }
 
-        // BC-01: Reject returning reference to stack-local variable.
-        // Only catches direct `_0 = Ref(&local)` where local was assigned from
-        // a constant or aggregate (not derived from a parameter).
+        // BC-01 uses the same borrow span, code and module as `check`.
         let t_bc01_start = blood_clock_millis();
-        {
-            let mir_ref = &mir_result.body;
-            let param_end: u32 = 1 + mir_ref.param_count;
-            for dbb in 0usize..mir_ref.basic_blocks.len() {
-                let dblk = &mir_ref.basic_blocks[dbb];
-                let has_ret = match &dblk.terminator {
-                    &Option.Some(ref t) => {
-                        match &t.kind { &mir_term.TerminatorKind.Return => true, _ => false, }
-                    }
-                    &Option.None => false,
-                };
-                if has_ret {
-                    for dsi in 0usize..dblk.statements.len() {
-                        match &dblk.statements[dsi].kind {
-                            &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
-                                if place.local.index == 0 {
-                                    match rvalue {
-                                        &mir_types.Rvalue.Ref { ref place: rp, mutable: _ } => {
-                                            if rp.local.index >= param_end && rp.projection.len() == 0 {
-                                                // Trace: only reject if local was initialized from
-                                                // a constant (not from a parameter access/projection)
-                                                let ref_local_idx = rp.local.index;
-                                                let mut is_const_init = false;
-                                                for tsi in 0usize..dblk.statements.len() {
-                                                    match &dblk.statements[tsi].kind {
-                                                        &mir_stmt.StatementKind.Assign { ref place: tp, ref rvalue: trv } => {
-                                                            if tp.local.index == ref_local_idx && tp.projection.len() == 0 {
-                                                                match trv {
-                                                                    &mir_types.Rvalue.Use(ref op) => {
-                                                                        match op {
-                                                                            &mir_types.Operand.Constant(_) => { is_const_init = true; }
-                                                                            &mir_types.Operand.Copy(ref src) => {
-                                                                                // One-level trace: check if source is also const
-                                                                                if src.projection.len() == 0 && src.local.index >= param_end {
-                                                                                    for tsi2 in 0usize..dblk.statements.len() {
-                                                                                        match &dblk.statements[tsi2].kind {
-                                                                                            &mir_stmt.StatementKind.Assign { ref place: tp2, ref rvalue: trv2 } => {
-                                                                                                if tp2.local.index == src.local.index && tp2.projection.len() == 0 {
-                                                                                                    match trv2 {
-                                                                                                        &mir_types.Rvalue.Use(ref op2) => {
-                                                                                                            match op2 {
-                                                                                                                &mir_types.Operand.Constant(_) => { is_const_init = true; }
-                                                                                                                _ => {}
-                                                                                                            }
-                                                                                                        }
-                                                                                                        &mir_types.Rvalue.Aggregate { kind: _, ref operands } => { is_const_init = true; }
-                                                                                                        _ => {}
-                                                                                                    }
-                                                                                                }
-                                                                                            }
-                                                                                            _ => {}
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                            _ => {}
-                                                                        }
-                                                                    }
-                                                                    &mir_types.Rvalue.Aggregate { kind: _, ref operands } => { is_const_init = true; }
-                                                                    _ => {}
-                                                                }
-                                                            }
-                                                        }
-                                                        _ => {}
-                                                    }
-                                                }
-                                                if is_const_init {
-                                                    eprint_str("\nerror[E0503]: cannot return reference to local variable\n");
-                                                    eprint_str("  --> in function ");
-                                                    eprint_str(work.fn_name.as_str());
-                                                    eprint_str("\n  = note: reference to stack-local escapes function scope\n");
-                                                    panic("cannot return reference to local variable");
-                                                }
-                                            }
-                                        }
-                                        &mir_types.Rvalue.Use(ref ret_op) => {
-                                            // Indirect: _0 = Copy(src) — trace src
-                                            match ret_op {
-                                                &mir_types.Operand.Copy(ref src_place) => {
-                                                    if src_place.projection.len() == 0 && src_place.local.index >= param_end {
-                                                        // Find src's assignment in same block
-                                                        for bsi in 0usize..dblk.statements.len() {
-                                                            match &dblk.statements[bsi].kind {
-                                                                &mir_stmt.StatementKind.Assign { ref place: bp, ref rvalue: brv } => {
-                                                                    if bp.local.index == src_place.local.index && bp.projection.len() == 0 {
-                                                                        // Trace one more level for Copy chains
-                                                                        match brv {
-                                                                            &mir_types.Rvalue.Ref { ref place: ref_p, mutable: _ } => {
-                                                                                if ref_p.local.index >= param_end && ref_p.projection.len() == 0 {
-                                                                                    eprint_str("\nerror[E0503]: cannot return reference to local variable\n");
-                                                                                    eprint_str("  --> in function ");
-                                                                                    eprint_str(work.fn_name.as_str());
-                                                                                    eprint_str("\n  = note: reference to stack-local escapes function scope\n");
-                                                                                    panic("cannot return reference to local variable");
-                                                                                }
-                                                                            }
-                                                                            &mir_types.Rvalue.Use(ref inner_op) => {
-                                                                                // Copy chain: trace one more level
-                                                                                match inner_op {
-                                                                                    &mir_types.Operand.Copy(ref inner_src) => {
-                                                                                        if inner_src.projection.len() == 0 && inner_src.local.index >= param_end {
-                                                                                            for bsi2 in 0usize..dblk.statements.len() {
-                                                                                                match &dblk.statements[bsi2].kind {
-                                                                                                    &mir_stmt.StatementKind.Assign { ref place: bp2, ref rvalue: brv2 } => {
-                                                                                                        if bp2.local.index == inner_src.local.index && bp2.projection.len() == 0 {
-                                                                                                            match brv2 {
-                                                                                                                &mir_types.Rvalue.Ref { ref place: rp2, mutable: _ } => {
-                                                                                                                    if rp2.local.index >= param_end && rp2.projection.len() == 0 {
-                                                                                                                        eprint_str("\nerror[E0503]: cannot return reference to local variable\n");
-                                                                                                                        eprint_str("  --> in function ");
-                                                                                                                        eprint_str(work.fn_name.as_str());
-                                                                                                                        eprint_str("\n  = note: reference to stack-local escapes function scope\n");
-                                                                                                                        panic("cannot return reference to local variable");
-                                                                                                                    }
-                                                                                                                }
-                                                                                                                _ => {}
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                    _ => {}
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                    _ => {}
-                                                                                }
-                                                                            }
-                                                                            _ => {}
-                                                                        }
-                                                                    }
-                                                                }
-                                                                _ => {}
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+        if report_local_return(&mir_result.body, &lower_result.module_names, work.module_index, root_source, root_path) {
+            region_destroy(mir_region);
+            return CodegenPass2Result {
+                mono_requests: all_mono_requests, next_mono_def_id: next_mono_def_id,
+                fn_temp_region: fn_temp_region, mir_lowering_errors: mir_lowering_error_count + 1,
+            };
         }
         t_bc01_scan_total += blood_clock_millis() - t_bc01_start;
 
@@ -4078,6 +3954,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
         generics.has_const_generics, &generics.const_generic_fn_set, &generics.const_generic_param_counts,
         &generics.turbofish_const_args, 0,
         &generics.type_generic_fn_set, &typeck_result.type_generic_calls,
+        expanded_source.as_str(), path,
     );
     if common.timings() { eprint_str("[pass2_done]"); }
 
@@ -4092,7 +3969,10 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
 
     // Pass 2b: Monomorphization — generate specialized copies of const-generic and type-generic functions.
     if pass2_result.mono_requests.len() > 0 {
-        compile_monomorphized_bodies(&mut ctx, &pass2_result, &lower_result, &typeck_result, args, output_path, mod_count, &generics.type_generic_fn_set);
+        if !compile_monomorphized_bodies(&mut ctx, &pass2_result, &lower_result, &typeck_result, args, output_path, mod_count, &generics.type_generic_fn_set, expanded_source.as_str(), path) {
+            destroy_compilation_regions(pass2_result.fn_temp_region, codegen_region, hir_region);
+            return false;
+        }
     }
 
     mem_profile_at(args, "After codegen pass2", 0 as u64, hir_region, codegen_region);
@@ -4961,7 +4841,9 @@ fn compile_monomorphized_bodies(
     // S85: type-generic fn set so the mono'd body's MIR lowering recognizes
     // the inner type-generic callee and emits a MonoRequest for it.
     type_generic_fn_set: &Vec<u32>,
-) {
+    root_source: &str,
+    root_path: &str,
+) -> bool {
     if common.timings() { common.eprint_wrap_usize("[mono:", pass2_result.mono_requests.len(), "]"); }
 
     // Shared MIR region for monomorphization — created once, reset between functions.
@@ -5235,6 +5117,10 @@ fn compile_monomorphized_bodies(
                     }
                 }
 
+                if report_local_return(&mono_mir.body, &lower_result.module_names, body_entry.module_index, root_source, root_path) {
+                    region_destroy(mono_mir_region);
+                    return false;
+                }
                 // Codegen the specialized body
                 let mono_ir = codegen.generate_function_with_ctx(ctx, &mono_mir.body, req.fn_name.as_str(), 0, mod_count);
                 if !file_append_string(output_path, mono_ir.as_str()) { ctx.write_failed = true; }
@@ -5312,6 +5198,7 @@ fn compile_monomorphized_bodies(
 
     // Destroy mono MIR region after all mono functions processed
     region_destroy(mono_mir_region);
+    true
 }
 
 /// Emits content hashes for all function bodies. Prints hash-to-name mappings,

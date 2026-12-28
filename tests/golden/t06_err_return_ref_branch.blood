@@ -1,0 +1,8 @@
+// COMPILE_FAIL: E0503
+// EXPECT: error[E0503]: cannot return reference to local variable
+// EXPECT: t06_err_return_ref_branch.blood:6:
+fn branch(c: bool, p: &i32) -> &i32 {
+    let x: i32 = 7;
+    if c { &x } else { p }
+}
+fn main() -> i32 { 0 }

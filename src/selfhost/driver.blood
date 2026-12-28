@@ -33,7 +33,6 @@ mod type_intern;
 mod mir_init;
 mod mir_types;
 mod mir_stmt;
-mod mir_term;
 mod macro_expand;
 
 // ============================================================
@@ -591,15 +590,18 @@ impl Compiler {
         }
 
         // Post-typeck MIR validation: init check + dangling ref rejection (BC-01)
-        // Only check main-file bodies (external module bodies may have incomplete scope)
+        // Imported functions returning references need the same BC-01 check.
+        // Definite init and linearity still use the existing root-file policy.
         let mut safety_errors: Vec<error.CompileError> = Vec.new();
-        for bi in 0usize..lower_result.main_body_count {
+        for bi in 0usize..lower_result.bodies.len() {
             let body_entry = &lower_result.bodies[bi];
             let fn_info = find_fn_for_body(&lower_result.items, body_entry.body_id);
             let return_ty = match &fn_info {
                 &Option.Some(ref info) => type_intern.TyId.new(info.return_ty.index),
                 &Option.None => type_intern.CommonTypes.unit(),
             };
+            let is_root = bi < lower_result.main_body_count;
+            if !is_root && !type_intern.is_ref_id(return_ty) { continue; }
             let span = match &fn_info {
                 &Option.Some(ref info) => info.span,
                 &Option.None => common.Span.new(0, 0, 1, 1),
@@ -622,7 +624,7 @@ impl Compiler {
             );
 
             // Definite initialization + linearity check
-            if mir_result.errors.len() == 0 {
+            if is_root && mir_result.errors.len() == 0 {
                 let init_result = mir_init.analyze_init(&mir_result.body);
                 for ii in 0usize..init_result.errors.len() {
                     safety_errors.push(error.CompileError.new(
@@ -639,39 +641,7 @@ impl Compiler {
                 }
             }
 
-            // BC-01: Reject returning reference to stack-local variable
-            let param_end: u32 = 1 + mir_result.body.param_count;
-            for dbb in 0usize..mir_result.body.basic_blocks.len() {
-                let dblk = &mir_result.body.basic_blocks[dbb];
-                let has_ret = match &dblk.terminator {
-                    &Option.Some(ref t) => {
-                        match &t.kind { &mir_term.TerminatorKind.Return => true, _ => false, }
-                    }
-                    &Option.None => false,
-                };
-                if has_ret {
-                    for dsi in 0usize..dblk.statements.len() {
-                        match &dblk.statements[dsi].kind {
-                            &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
-                                if place.local.index == 0 {
-                                    match rvalue {
-                                        &mir_types.Rvalue.Ref { ref place: rp, mutable: _ } => {
-                                            if rp.local.index >= param_end && rp.projection.len() == 0 {
-                                                safety_errors.push(error.CompileError.new(
-                                                    error.CompilePhase.TypeCheck,
-                                                    common.make_string("cannot return reference to local variable"),
-                                                ));
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            collect_return_errors(&mir_result.body, &lower_result.module_names, body_entry.module_index, &mut safety_errors);
         }
 
         if safety_errors.len() > 0 {
@@ -883,6 +853,99 @@ fn attach_source_file(ce: &mut error.CompileError, module_names: &Vec<String>, m
         common.append_u32(&mut note, module_index);
         note.push_str("; location is shown against the root file and may be wrong");
         ce.notes.push(note);
+    }
+}
+
+/// BC-01: walk the reaching definition of the returned value backwards.
+/// Following each plain copy/move strictly decreases the statement position;
+/// no alias-depth limit, no lookup through an overwritten earlier assignment.
+/// Projections, calls and predecessor blocks need a separate dataflow analysis.
+fn returned_borrow(block: &mir_body.BasicBlockData, at: usize, param_end: u32) -> Option<common.Span> {
+    let mut target: u32 = 0;
+    let mut i = at + 1;
+    while i > 0 {
+        i -= 1;
+        let stmt = &block.statements[i];
+        match &stmt.kind {
+            &mir_stmt.StatementKind.Assign { ref place, ref rvalue } => {
+                if place.local.index != target || !place.is_local() || place.is_static() {
+                    continue;
+                }
+                match rvalue {
+                    &mir_types.Rvalue.Ref { ref place: src, mutable: _ } => {
+                        if src.is_static() { return Option.None; }
+                        if src.is_local() {
+                            if src.local.index >= param_end { return Option.Some(stmt.span); }
+                            return Option.None;
+                        }
+                        // Follow a borrowed base back through ordinary local
+                        // copies, including a reference to a stack array.
+                        match &src.projection[0] {
+                            &mir_types.PlaceElem.Deref => {
+                                target = src.local.index;
+                                if target < param_end { return Option.None; }
+                            }
+                            _ => return Option.None,
+                        }
+                    }
+                    &mir_types.Rvalue.Use(ref operand) => {
+                        match operand {
+                            &mir_types.Operand.Copy(ref src) => {
+                                if !src.is_local() || src.is_static() { return Option.None; }
+                                target = src.local.index;
+                            }
+                            &mir_types.Operand.Move(ref src) => {
+                                if !src.is_local() || src.is_static() { return Option.None; }
+                                target = src.local.index;
+                            }
+                            &mir_types.Operand.Constant(_) => return Option.None,
+                        }
+                        if target < param_end { return Option.None; }
+                    }
+                    // This check tracks borrowed storage, not computed values.
+                    _ => return Option.None,
+                }
+            }
+            // Other statements do not assign the tracked place.
+            _ => {}
+        }
+    }
+    Option.None
+}
+
+/// A branch may write the return place then jump to a common return block.
+/// Check each such assignment at its origin, not just the block terminator.
+/// Same-block copies are traced to the borrow, never to an arbitrary earlier
+/// assignment. This does not claim a general interprocedural lifetime proof.
+pub fn collect_return_errors(
+    body: &mir_body.MirBody, names: &Vec<String>, module_index: u32,
+    errors: &mut Vec<error.CompileError>,
+) {
+    for bi in 0usize..body.basic_blocks.len() {
+        let block = &body.basic_blocks[bi];
+        for si in 0usize..block.statements.len() {
+            let returns = match &block.statements[si].kind {
+                &mir_stmt.StatementKind.Assign { ref place, rvalue: _ } => {
+                    place.is_return_place() && !place.is_static()
+                }
+                _ => false,
+            };
+            if returns {
+                match returned_borrow(block, si, 1 + body.param_count) {
+                    Option.Some(span) => {
+                        let mut diag = error.CompileError.with_code(
+                            error.CompilePhase.TypeCheck,
+                            common.make_string("cannot return reference to local variable"),
+                            span, common.make_string("E0503"),
+                        );
+                        attach_source_file(&mut diag, names, module_index);
+                        diag.notes.push(common.make_string("return the value or borrow storage owned by the caller"));
+                        errors.push(diag);
+                    }
+                    Option.None => {}
+                }
+            }
+        }
     }
 }
 

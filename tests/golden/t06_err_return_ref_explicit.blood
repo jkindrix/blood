@@ -1,0 +1,11 @@
+// COMPILE_FAIL: E0503
+// EXPECT: error[E0503]: cannot return reference to local variable
+// EXPECT: t06_err_return_ref_explicit.blood:8:12
+// EXPECT: return &mut value;
+// EXPECT: ^^^^^^^^^^
+fn bad() -> &mut i32 {
+    let mut value: i32 = 7;
+    return &mut value;
+}
+
+fn main() -> i32 { 0 }

@@ -1,0 +1,12 @@
+// COMPILE_FAIL: E0503
+// EXPECT: error[E0503]: cannot return reference to local variable
+// EXPECT: t06_err_return_ref_alias.blood:8:23
+// EXPECT: let alias: &i32 = &value;
+// Follow the copies back to the borrow, not the use of `alias`.
+fn bad() -> &i32 {
+    let value: i32 = 7;
+    let alias: &i32 = &value;
+    alias
+}
+
+fn main() -> i32 { 0 }
