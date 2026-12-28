@@ -47,6 +47,26 @@ probe mismatch 1 'Compile fail: 1' "${run[@]}"
 printf '%s\n' '// COMPILE_FAIL: no message expectation' 'fn main() -> i32 { 0 }' > "$GOLDEN_TESTS/t06_err_example.blood"
 probe nodiagnostic 1 'Compile fail: 1' ./build_selfhost.sh test golden /usr/bin/false -q --force
 probe noncompiler 1 'Compile fail: 1' ./build_selfhost.sh test golden /usr/bin/true -q --force
+# Bind hashing and invocation to the same executable even for a bare path.
+cp -- "$compiler" local-driver
+cp "$root/tests/golden/t00_arithmetic.blood" "$GOLDEN_TESTS/t06_err_example.blood"
+probe local-name 0 'Passed: 1' ./build_selfhost.sh test golden local-driver -q
+probe local-cache 0 '(cached: 1)' ./build_selfhost.sh test golden local-driver -q
+chmod -x local-driver
+probe not-executable 1 'not executable' ./build_selfhost.sh test golden local-driver -q
+# A nonzero backend exit cannot stand in for a language diagnostic.
+printf '%s\n' '// COMPILE_FAIL: no message expectation' 'fn main() -> i32 { 0 }' > "$GOLDEN_TESTS/t06_err_example.blood"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "clang: error: synthetic backend error\\n" >&2; exit 1' > bad-tool
+chmod +x bad-tool
+probe backend 1 'Compile fail: 1' ./build_selfhost.sh test golden "$PWD/bad-tool" -q --force
+# A process exit with a signal status and no Blood panic message fails.
+printf '%s\n' '// EXPECT_EXIT: nonzero' 'fn main() -> i32 { 136 }' > "$GOLDEN_TESTS/t06_err_example.blood"
+probe signal-status 1 'Run fail: 1' "${run[@]}" --force
+# A forced cold pass must not erase an unrelated home or repository cache.
+mkdir -p "$HOME/.blood/cache" "$scratch/other/.blood-cache"
+touch "$HOME/.blood/cache/keep" "$scratch/other/.blood-cache/keep"
+probe clean 0 'Caches removed' ./build_selfhost.sh clean-cache
+[[ -f $HOME/.blood/cache/keep && -f $scratch/other/.blood-cache/keep ]] || { printf 'FAIL cache scope\n'; failures=$((failures+1)); }
 mkdir "$scratch/empty"
 probe empty 1 'No golden tests' env GOLDEN_TESTS="$scratch/empty" "${run[@]}"
 (( failures == 0 ))
