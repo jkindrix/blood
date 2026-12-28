@@ -303,8 +303,8 @@ pub fn main() -> i32 {
     // Execute the command
     match &args.command {
         &Command.Check => run_check(&args),
-        &Command.Build => run_build(&args),
-        &Command.Run => run_run(&args),
+        &Command.Build => build_program(&args, false),
+        &Command.Run => build_program(&args, true),
         &Command.Test => run_test(&args),
         &Command.Clean => run_clean(&args),
         &Command.Help => run_help(&args),
@@ -515,336 +515,153 @@ fn resolve_clang_tool() -> String {
     common.make_string("clang-18")
 }
 
-/// Runs the build command.
-/// Uses streaming codegen to write IR directly to file, avoiding OOM.
-/// Then invokes the resolved llc and clang binaries (LLC/CLANG env vars,
-/// defaulting to llc-18/clang-18) to produce an executable.
-fn run_build(args: &Args) -> i32 {
-    match &args.source_file {
-        &Option.Some(ref path) => {
-            // Resolve LLVM toolchain binaries from LLC/CLANG env vars, defaulting
-            // to llc-18/clang-18. Callers can override via LLC=llc-19 etc.
-            let llc_tool = resolve_llc_tool();
-            let clang_tool = resolve_clang_tool();
-
-            // Discover runtime libraries early (fail before expensive IR generation)
-            let runtime = match find_runtime_paths() {
-                Option.Some(rt) => rt,
-                Option.None => { return 1; }
-            };
-
-            // Resolve build directory and create profile subdirectory
-            let build_dir = resolve_build_dir(args);
-            let profile_dir = source.join_path(build_dir.as_str(), profile_subdir(args));
-            main_helpers.ensure_dir(profile_dir.as_str());
-
-            let stem = main_helpers.file_stem(path);
-
-            // Determine output path for LLVM IR
-            let ll_path = match &args.output_file {
-                &Option.Some(ref out) => out.clone(),
-                &Option.None => {
-                    let mut p = profile_dir.clone();
-                    p.push('/');
-                    p.push_str(stem.as_str());
-                    p.push_str(".ll");
-                    p
-                }
-            };
-
-            // Phase 1: Generate LLVM IR via streaming codegen
-            let result = compile_file_streaming(path.as_str(), ll_path.as_str(), args);
-            if !result {
-                return 1;
-            }
-            main_helpers.print_success("Wrote LLVM IR to: ");
-            print_str(ll_path.as_str());
-            print_newline();
-
-            // Early return for --emit llvm-ir
-            match &args.emit_mode {
-                &EmitMode.LlvmIr => { return 0; }
-                &EmitMode.Full => {}
-                &EmitMode.Obj => {}
-            }
-
-            // Phase 2+3: Compile IR → .o → binary
-            if args.split_modules {
-                // Per-module: compile each changed .ll, link all .o files
-                let obj_dir_path = source.join_path(build_dir.as_str(), "obj");
-                let base_path = main_helpers.strip_ll_ext(&ll_path);
-                let bin_path = base_path;
-                let llc_start = blood_clock_millis();
-
-                // Run llc on each .ll in obj/ that is newer than its .o (parallel)
-                let mut llc_cmd = String.new();
-                llc_cmd.push_str("pids=\"\"; for f in ");
-                llc_cmd.push_str(obj_dir_path.as_str());
-                llc_cmd.push_str("/*.ll; do o=\"${f%.ll}.o\"; if [ \"$f\" -nt \"$o\" ] 2>/dev/null || [ ! -f \"$o\" ]; then (");
-                llc_cmd.push_str(llc_tool.as_str());
-                llc_cmd.push_str(" \"$f\" -O");
-                if args.opt_level == 0 {
-                    llc_cmd.push('0');
-                } else if args.opt_level == 1 {
-                    llc_cmd.push('1');
-                } else if args.opt_level == 2 {
-                    llc_cmd.push('2');
-                } else {
-                    llc_cmd.push('3');
-                }
-                llc_cmd.push_str(" -filetype=obj -relocation-model=pic -o \"$o\" || exit 1) & pids=\"$pids $!\"; fi; done; rc=0; for p in $pids; do wait $p || rc=1; done; exit $rc");
-                let llc_result = system(llc_cmd.as_str());
-                let llc_elapsed = blood_clock_millis() - llc_start;
-                if llc_result != 0 {
-                    main_helpers.print_error("llc failed on per-module .ll files");
-                    return 1;
-                }
-
-                // Early return for --emit obj
-                match &args.emit_mode {
-                    &EmitMode.Obj => { return 0; }
-                    &EmitMode.Full => {}
-                    &EmitMode.LlvmIr => {}
-                }
-
-                // Link all .o files
-                let mut clang_cmd = String.new();
-                clang_cmd.push_str(clang_tool.as_str());
-                clang_cmd.push(' ');
-                clang_cmd.push_str(obj_dir_path.as_str());
-                clang_cmd.push_str("/*.o ");
-                clang_cmd.push_str(runtime.rust_runtime.as_str());
-                clang_cmd.push_str(" -Wl,-z,muldefs");
-                if args.strip {
-                    clang_cmd.push_str(" -s");
-                }
-                clang_cmd.push_str(" -lm -ldl -lpthread");
-                if args.sanitize_address {
-                    clang_cmd.push_str(" -fsanitize=address");
-                }
-                clang_cmd.push_str(" -pie -o ");
-                clang_cmd.push_str(bin_path.as_str());
-                let clang_start = blood_clock_millis();
-                let clang_result = system(clang_cmd.as_str());
-                let clang_elapsed = blood_clock_millis() - clang_start;
-                if clang_result != 0 {
-                    main_helpers.print_error("clang linking failed");
-                    return 1;
-                }
-                main_helpers.print_success("Wrote executable to: ");
-                print_str(bin_path.as_str());
-                print_newline();
-
-                if args.timings {
-                    print_str("  llc (per-module)      ");
-                    print_timing_ms(llc_elapsed);
-                    print_str("  clang (link)          ");
-                    print_timing_ms(clang_elapsed);
-                }
-
-                0
-            } else {
-            // Monolithic: single .ll → .o → binary
-            let base_path = main_helpers.strip_ll_ext(&ll_path);
-            let mut obj_path = common.make_string(base_path.as_str());
-            obj_path.push_str(".o");
-            let mut llc_cmd = String.new();
-            llc_cmd.push_str(llc_tool.as_str());
-            llc_cmd.push(' ');
-            llc_cmd.push_str(ll_path.as_str());
-            if args.opt_level == 0 {
-                llc_cmd.push_str(" -O0");
-            } else if args.opt_level == 1 {
-                llc_cmd.push_str(" -O1");
-            } else if args.opt_level == 2 {
-                llc_cmd.push_str(" -O2");
-            } else {
-                llc_cmd.push_str(" -O3");
-            }
-            llc_cmd.push_str(" -filetype=obj -relocation-model=pic -o ");
-            llc_cmd.push_str(obj_path.as_str());
-            let llc_start = blood_clock_millis();
-            let llc_result = system(llc_cmd.as_str());
-            let llc_elapsed = blood_clock_millis() - llc_start;
-            if llc_result != 0 {
-                main_helpers.print_error("llc failed to compile IR to object file");
-                return 1;
-            }
-            main_helpers.print_success("Wrote object file to: ");
-            print_str(obj_path.as_str());
-            print_newline();
-
-            // Early return for --emit obj
-            match &args.emit_mode {
-                &EmitMode.Obj => { return 0; }
-                &EmitMode.Full => {}
-                &EmitMode.LlvmIr => {}
-            }
-
-            // Phase 3: Link with clang, blood runtime, and C runtime stub
-            let bin_path = base_path;
-            let mut clang_cmd = String.new();
-            clang_cmd.push_str(clang_tool.as_str());
-            clang_cmd.push(' ');
-            clang_cmd.push_str(obj_path.as_str());
-            clang_cmd.push_str(" ");
-            clang_cmd.push_str(runtime.rust_runtime.as_str());
-            clang_cmd.push_str(" -Wl,-z,muldefs");
-            if args.strip {
-                clang_cmd.push_str(" -s");
-            }
-            clang_cmd.push_str(" -lm -ldl -lpthread");
-            if args.sanitize_address {
-                clang_cmd.push_str(" -fsanitize=address");
-            }
-            clang_cmd.push_str(" -pie -o ");
-            clang_cmd.push_str(bin_path.as_str());
-            let clang_start = blood_clock_millis();
-            let clang_result = system(clang_cmd.as_str());
-            let clang_elapsed = blood_clock_millis() - clang_start;
-            if clang_result != 0 {
-                main_helpers.print_error("clang linking failed");
-                return 1;
-            }
-            main_helpers.print_success("Wrote executable to: ");
-            print_str(bin_path.as_str());
-            print_newline();
-
-            if args.timings {
-                print_str("  llc                  ");
-                print_timing_ms(llc_elapsed);
-                print_str("  clang                ");
-                print_timing_ms(clang_elapsed);
-            }
-
-            0
-            } // end else (monolithic path)
+/// Choose backend inputs from the current frontend result, never a directory
+/// glob. In split mode wait for each bounded batch, even after a failed job.
+/// Each compiler command receives one complete, shell-quoted argument per path.
+fn compile_objects(args: &Args, tool: &str, ir: &str, modules: &Vec<String>) -> bool {
+    let mut cmd = String.new();
+    if modules.len() > 0 {
+        cmd.push_str("rc=0; pids=''; n=0; wait_batch() { for p in $pids; do wait \"$p\" || rc=1; done; pids=''; n=0; }; for f in");
+        for mi in 0usize..modules.len() {
+            cmd.push(' ');
+            main_helpers.shell_quote_into(&mut cmd, modules[mi].as_str());
         }
-        &Option.None => {
-            main_helpers.print_error("No source file specified");
-            1
+        cmd.push_str("; do o=\"${f%.ll}.o\"; ");
+        if !args.no_cache {
+            cmd.push_str("if [ -s \"$o\" ] && [ \"$o\" -nt \"$f\" ]; then continue; fi; ");
         }
+        // Only publish a complete object; a failed backend must not leave a
+        // newer, truncated file that could pass the next timestamp check.
+        cmd.push_str("(tmp=\"$o.$$.tmp\"; ");
+        main_helpers.shell_quote_into(&mut cmd, tool);
+        cmd.push_str(" \"$f\"");
+    } else {
+        main_helpers.shell_quote_into(&mut cmd, tool);
+        cmd.push(' ');
+        main_helpers.shell_quote_into(&mut cmd, ir);
     }
+    cmd.push_str(" -O");
+    push_usize(&mut cmd, args.opt_level as usize);
+    cmd.push_str(" -filetype=obj -relocation-model=pic -o ");
+    if modules.len() > 0 {
+        cmd.push_str("\"$tmp\" && test -s \"$tmp\" && mv -f -- \"$tmp\" \"$o\" || { rm -f -- \"$tmp\"; exit 1; }) & pids=\"$pids $!\"; n=$((n+1)); if [ \"$n\" -ge ");
+        if args.no_parallel { cmd.push('1'); } else { cmd.push('4'); }
+        cmd.push_str(" ]; then wait_batch; fi; done; wait_batch; exit \"$rc\"");
+    } else {
+        let input = common.make_string(ir);
+        let mut obj = main_helpers.strip_ll_ext(&input);
+        obj.push_str(".o");
+        main_helpers.shell_quote_into(&mut cmd, obj.as_str());
+    }
+    system(cmd.as_str()) == 0
 }
 
-/// Runs the run command.
-/// Compiles source to LLVM IR, invokes the resolved llc/clang binaries
-/// (LLC/CLANG env vars, defaulting to llc-18/clang-18), then executes.
-fn run_run(args: &Args) -> i32 {
-    match &args.source_file {
-        &Option.Some(ref path) => {
-            // Resolve LLVM toolchain binaries from LLC/CLANG env vars.
-            let llc_tool = resolve_llc_tool();
-            let clang_tool = resolve_clang_tool();
-
-            // Discover runtime libraries early (fail before expensive IR generation)
-            let runtime = match find_runtime_paths() {
-                Option.Some(rt) => rt,
-                Option.None => { return 1; }
-            };
-
-            // Resolve build directory and create profile subdirectory
-            let build_dir = resolve_build_dir(args);
-            let profile_dir = source.join_path(build_dir.as_str(), profile_subdir(args));
-            main_helpers.ensure_dir(profile_dir.as_str());
-
-            let stem = main_helpers.file_stem(path);
-
-            // Phase 1: Generate LLVM IR
-            let ll_path = {
-                let mut p = profile_dir.clone();
-                p.push('/');
-                p.push_str(stem.as_str());
-                p.push_str(".ll");
-                p
-            };
-            let result = compile_file_streaming(path.as_str(), ll_path.as_str(), args);
-            if !result {
-                return 1;
-            }
-
-            // Early return for --emit llvm-ir
-            match &args.emit_mode {
-                &EmitMode.LlvmIr => {
-                    main_helpers.print_success("Wrote LLVM IR to: ");
-                    print_str(ll_path.as_str());
-                    print_newline();
-                    return 0;
-                }
-                &EmitMode.Full => {}
-                &EmitMode.Obj => {}
-            }
-
-            // Phase 2: Compile IR to object file with llc
-            let base_path = main_helpers.strip_ll_ext(&ll_path);
-            let mut obj_path = common.make_string(base_path.as_str());
-            obj_path.push_str(".o");
-            let mut llc_cmd = String.new();
-            llc_cmd.push_str(llc_tool.as_str());
-            llc_cmd.push(' ');
-            llc_cmd.push_str(ll_path.as_str());
-            if args.opt_level == 0 {
-                llc_cmd.push_str(" -O0");
-            } else if args.opt_level == 1 {
-                llc_cmd.push_str(" -O1");
-            } else if args.opt_level == 2 {
-                llc_cmd.push_str(" -O2");
-            } else {
-                llc_cmd.push_str(" -O3");
-            }
-            llc_cmd.push_str(" -filetype=obj -relocation-model=pic -o ");
-            llc_cmd.push_str(obj_path.as_str());
-            let llc_result = system(llc_cmd.as_str());
-            if llc_result != 0 {
-                main_helpers.print_error("llc failed to compile IR to object file");
-                return 1;
-            }
-
-            // Early return for --emit obj
-            match &args.emit_mode {
-                &EmitMode.Obj => {
-                    main_helpers.print_success("Wrote object file to: ");
-                    print_str(obj_path.as_str());
-                    print_newline();
-                    return 0;
-                }
-                &EmitMode.Full => {}
-                &EmitMode.LlvmIr => {}
-            }
-
-            // Phase 3: Link with clang, blood runtime, and C runtime stub
-            let bin_path = base_path;
-            let mut clang_cmd = String.new();
-            clang_cmd.push_str(clang_tool.as_str());
-            clang_cmd.push(' ');
-            clang_cmd.push_str(obj_path.as_str());
-            clang_cmd.push_str(" ");
-            clang_cmd.push_str(runtime.rust_runtime.as_str());
-            clang_cmd.push_str(" -Wl,-z,muldefs");
-            if args.strip {
-                clang_cmd.push_str(" -s");
-            }
-            clang_cmd.push_str(" -lm -ldl -lpthread");
-            if args.sanitize_address {
-                clang_cmd.push_str(" -fsanitize=address");
-            }
-            clang_cmd.push_str(" -pie -o ");
-            clang_cmd.push_str(bin_path.as_str());
-            let clang_result = system(clang_cmd.as_str());
-            if clang_result != 0 {
-                main_helpers.print_error("clang linking failed");
-                return 1;
-            }
-
-            // Phase 4: Execute the binary
-            let exit_code = system(bin_path.as_str());
-            exit_code
-        }
+/// Both build and run honor the same flags, object selection and exit checks.
+fn build_program(args: &Args, execute: bool) -> i32 {
+    let path = match &args.source_file {
+        &Option.Some(ref path) => path.clone(),
         &Option.None => {
             main_helpers.print_error("No source file specified");
-            1
+            return 1;
+        }
+    };
+    let runtime = match find_runtime_paths() {
+        Option.Some(rt) => rt,
+        Option.None => return 1,
+    };
+    let build_dir = resolve_build_dir(args);
+    let profile_dir = source.join_path(build_dir.as_str(), profile_subdir(args));
+    main_helpers.ensure_dir(profile_dir.as_str());
+    let mut stem = main_helpers.file_stem(&path);
+    stem.push_str(".ll");
+    let mut ll_path = source.join_path(profile_dir.as_str(), stem.as_str());
+    if !execute {
+        match &args.output_file {
+            &Option.Some(ref out) => { ll_path = out.clone(); }
+            &Option.None => {}
         }
     }
+    let mut modules: Vec<String> = Vec.new();
+    if !compile_file_streaming(path.as_str(), ll_path.as_str(), args, &mut modules) {
+        return 1;
+    }
+    let emit_obj = match &args.emit_mode {
+        &EmitMode.LlvmIr => false,
+        &EmitMode.Full => false,
+        &EmitMode.Obj => true,
+    };
+    let emit_ir = match &args.emit_mode {
+        &EmitMode.LlvmIr => true,
+        &EmitMode.Full => false,
+        &EmitMode.Obj => false,
+    };
+    if !execute || emit_ir {
+        main_helpers.print_success("Wrote LLVM IR to: ");
+        print_str(ll_path.as_str());
+        print_newline();
+    }
+    if emit_ir { return 0; }
+
+    let llc_tool = resolve_llc_tool();
+    let llc_start = blood_clock_millis();
+    if !compile_objects(args, llc_tool.as_str(), ll_path.as_str(), &modules) {
+        main_helpers.print_error("llc failed to compile IR to object file");
+        return 1;
+    }
+    let llc_elapsed = blood_clock_millis() - llc_start;
+    let bin_path = main_helpers.strip_ll_ext(&ll_path);
+    let clang_tool = resolve_clang_tool();
+    let mut link = String.new();
+    main_helpers.shell_quote_into(&mut link, clang_tool.as_str());
+    if modules.len() > 0 {
+        for mi in 0usize..modules.len() {
+            let mut obj = main_helpers.strip_ll_ext(&modules[mi]);
+            obj.push_str(".o");
+            link.push(' ');
+            main_helpers.shell_quote_into(&mut link, obj.as_str());
+        }
+    } else {
+        let mut obj = bin_path.clone();
+        obj.push_str(".o");
+        link.push(' ');
+        main_helpers.shell_quote_into(&mut link, obj.as_str());
+        if !execute || emit_obj {
+            main_helpers.print_success("Wrote object file to: ");
+            print_str(obj.as_str());
+            print_newline();
+        }
+    }
+    if emit_obj { return 0; }
+    link.push(' ');
+    main_helpers.shell_quote_into(&mut link, runtime.rust_runtime.as_str());
+    link.push_str(" -Wl,-z,muldefs");
+    if args.strip { link.push_str(" -s"); }
+    link.push_str(" -lm -ldl -lpthread");
+    if args.sanitize_address { link.push_str(" -fsanitize=address"); }
+    link.push_str(" -pie -o ");
+    main_helpers.shell_quote_into(&mut link, bin_path.as_str());
+    let clang_start = blood_clock_millis();
+    if system(link.as_str()) != 0 {
+        main_helpers.print_error("clang linking failed");
+        return 1;
+    }
+    let clang_elapsed = blood_clock_millis() - clang_start;
+    if execute {
+        let mut run = String.new();
+        main_helpers.shell_quote_into(&mut run, bin_path.as_str());
+        return system(run.as_str());
+    }
+    main_helpers.print_success("Wrote executable to: ");
+    print_str(bin_path.as_str());
+    print_newline();
+    if args.timings {
+        if modules.len() > 0 { print_str("  llc (per-module)      "); }
+        else { print_str("  llc                  "); }
+        print_timing_ms(llc_elapsed);
+        print_str("  clang (link)          ");
+        print_timing_ms(clang_elapsed);
+    }
+    0
 }
 
 /// Prints help message.
@@ -1174,7 +991,8 @@ fn run_single_test(
     build_args.no_cache = true;
 
     // Phase 1: Compile to LLVM IR via streaming codegen
-    let compile_ok = compile_file_streaming(harness_path.as_str(), ll_path.as_str(), &build_args);
+    let mut split_inputs: Vec<String> = Vec.new();
+    let compile_ok = compile_file_streaming(harness_path.as_str(), ll_path.as_str(), &build_args, &mut split_inputs);
 
     // Clean up harness source file
     let mut rm_harness = String.new();
@@ -4130,14 +3948,19 @@ fn destroy_compilation_regions(fn_temp_region: u64, codegen_region: u64, hir_reg
 /// - Parse region: holds AST nodes (destroyed after HIR lowering)
 /// - HIR region: holds HIR/typeck data (destroyed after codegen)
 /// - Per-function MIR regions: hold MIR bodies (destroyed after each function's IR is written)
-fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
+fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inputs: &mut Vec<String>) -> bool {
     let compile_start = blood_clock_millis();
 
     // === Build cache check ===
     let base_dir = source.parent_dir(path);
-    let cache_dir = build_cache.ensure_cache_dir(base_dir.as_str());
+    // A cached monolith cannot stand in for per-module files, hashes or
+    // requested diagnostics. In particular, a new build directory has none.
+    let use_ir_cache = !args.no_cache && !args.split_modules && !args.emit_hashes
+        && !args.dump_mir && !args.dump_types && !args.dump_layouts && !args.trace_codegen
+        && !args.validate_mir && !args.vft_dispatch && !args.mem_profile && !args.alloc_profile;
+    let cache_dir = if use_ir_cache { build_cache.ensure_cache_dir(base_dir.as_str()) } else { String.new() };
     let exe_path: &str = args_get(0);
-    let source_hash: u64 = if args.no_cache { 0 as u64 } else {
+    let source_hash: u64 = if !use_ir_cache { 0 as u64 } else {
         build_cache.try_cache(base_dir.as_str(), path, exe_path)
     };
 
@@ -4308,6 +4131,30 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
     // are freed and reused; in a bump region, they'd leak (~6 GB waste).
     region_deactivate();
 
+    // Own the link plan outside the HIR/codegen regions. Link only objects
+    // belonging to *this* compilation, even after a source loses an import.
+    // A single unit never produces obj/*.ll; compile the monolith directly.
+    if args.split_modules && module_count > 1 {
+        let obj_dir = source.join_path(inc_build_dir.as_str(), "obj");
+        for mi in 0usize..module_count {
+            let mut stem = if mi == 0 {
+                common.make_string("main")
+            } else {
+                main_helpers.file_stem(&lower_result.module_names[mi])
+            };
+            stem.push_str(".ll");
+            split_inputs.push(source.join_path(obj_dir.as_str(), stem.as_str()));
+        }
+        build_cache.sort_strings(split_inputs);
+        for idx in 1usize..split_inputs.len() {
+            if split_inputs[idx - 1].as_str() == split_inputs[idx].as_str() {
+                main_helpers.print_error("duplicate output name in --split-modules; use a monolithic build");
+                region_destroy(hir_region);
+                return false;
+            }
+        }
+    }
+
     // Emit content hashes if requested
     if args.emit_hashes {
         emit_content_hashes(&lower_result, expanded_source.as_str(), output_path, args.store_codebase);
@@ -4420,7 +4267,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
 
     // Split monolithic IR into per-module files (if requested).
     // Must happen before region destroys — ctx.fn_signatures are in codegen_region.
-    if args.split_modules {
+    if split_inputs.len() > 0 {
         let split_build_dir = resolve_build_dir(args);
         split_and_save_module_artifacts(
             output_path,
@@ -4435,6 +4282,7 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args) -> bool {
             path,
             base_dir.as_str(),
             exe_path,
+            !args.no_cache,
         );
     }
 
@@ -5473,6 +5321,7 @@ fn split_and_save_module_artifacts(
     path: &str,
     base_dir: &str,
     exe_path: &str,
+    save_cache: bool,
 ) {
     // Split: honors incremental skip flags if active, otherwise full split.
     if incremental_active {
@@ -5482,6 +5331,10 @@ fn split_and_save_module_artifacts(
     } else {
         split_monolithic_to_modules(output_path, worklist, module_names, ctx, build_dir);
     }
+
+    // A bootstrap build explicitly disables the cache. Do not re-read the
+    // dependency closure of every module or persist signatures in that case.
+    if !save_cache { return; }
 
     // Save fn_sigs cache (all signatures — fresh + cached).
     let sigs_text = ctx.serialize_fn_signatures();
