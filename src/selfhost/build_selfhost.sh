@@ -716,103 +716,117 @@ do_test_golden() {
 
     check_staleness "$bin"
 
-    # Parallelism: use available cores
+    # Cap concurrent compiler processes on memory-limited hosts. xargs -P 0
+    # means unlimited parallelism, so reject it before touching the cache.
     local jobs
     jobs=$(nproc 2>/dev/null || echo 4)
-
-    # Incremental cache: per-compiler, invalidated when compiler changes
-    local cache_dir="$BUILD_DIR/.golden-cache/$(basename "$bin")"
-    local compiler_mtime
-    compiler_mtime=$(stat -c '%Y' "$bin")
-
-    if [ "$FORCE" = "--force" ]; then
-        rm -rf "$cache_dir"
-    elif [ -f "$cache_dir/.mtime" ]; then
-        if [ "$(cat "$cache_dir/.mtime")" != "$compiler_mtime" ]; then
-            rm -rf "$cache_dir"
+    if [[ -n ${GOLDEN_JOBS:-} ]]; then
+        if ! [[ $GOLDEN_JOBS =~ ^[1-9][0-9]{0,9}$ ]] || (( GOLDEN_JOBS > 2147483647 )); then
+            die "GOLDEN_JOBS must be a decimal integer from 1 to 2147483647 (no leading zeros)"
+        fi
+        if (( GOLDEN_JOBS < jobs )); then
+            jobs=$GOLDEN_JOBS
         fi
     fi
-    mkdir -p "$cache_dir"
-    echo "$compiler_mtime" > "$cache_dir/.mtime"
 
-    # Temp dir for per-test result files
-    local results_dir
-    results_dir=$(mktemp -d)
-
-    # Enumerate tests
     local test_files=("$GOLDEN_TESTS"/t[0-9][0-9]_*.blood)
+    [ -f "${test_files[0]}" ] || die "No golden tests found in $GOLDEN_TESTS"
     local total=${#test_files[@]}
-
     step "Running golden tests through $(basename "$bin") ($total tests, $jobs workers)"
+
+    # Hash once per invocation, not once per worker. A stored result represents
+    # this driver, compiler, runtime, LLVM tools and standard library. Source
+    # names participate too: adding/removing a helper can change resolution.
+    local cache_dir="$BUILD_DIR/.golden-cache/$(basename "$bin")" results_dir
+    results_dir=$(mktemp -d) || die "Cannot create golden result directory"
+    mkdir -p "$cache_dir"
+    local runtime="$BLOOD_RUST_RUNTIME" context='' suite=''
+    [ -f "$runtime" ] || runtime="$(dirname "$bin")/libblood_runtime.a"
+    if [[ -f $runtime && -d $STDLIB_PATH ]]; then
+        context=$({
+            sha256sum -z -- "$bin" "$runtime" "$DIR/build_selfhost.sh" \
+                "$(command -v "$LLC")" "$(command -v "$CLANG")" || exit 1
+            find -L "$STDLIB_PATH" -type f -name '*.blood' -print0 |
+                LC_ALL=C sort -z | xargs -0 -r sha256sum -z --
+        } | sha256sum) || context=''
+        context=${context%% *}
+    fi
+    if [[ -n $context ]]; then
+        suite=$(find -L "$GOLDEN_TESTS" -type f -name '*.blood' -print0 |
+            LC_ALL=C sort -z | xargs -0 -r sha256sum -z -- | sha256sum) || suite=''
+        suite=${suite%% *}
+    fi
+    # Keep standalone tests incremental on edits. For potential imports or
+    # macro expansions, require a match on the *entire* fixture tree instead.
+    local -A dependencies=() keys=()
+    local src name record key previous
+    if [[ -n $suite ]]; then
+        local grep_rc=0
+        grep -lZ -E 'mod|use|include|[!#]' -- "${test_files[@]}" > "$results_dir/deps" || grep_rc=$?
+        (( grep_rc <= 1 )) || die "Cannot classify golden dependencies"
+        while IFS= read -r -d '' src; do dependencies["$src"]=1; done < "$results_dir/deps"
+        sha256sum -z -- "${test_files[@]}" > "$results_dir/inputs" || die "Cannot fingerprint golden inputs"
+        while IFS= read -r -d '' record; do
+            src=${record:66}
+            key="$context:${record:0:64}"
+            [[ ! ${dependencies[$src]+yes} ]] || key="$key:$suite"
+            keys["$src"]=$key
+        done < "$results_dir/inputs"
+    fi
+    local -a pending=()
+    local -A hits=()
+    for src in "${test_files[@]}"; do
+        name=${src##*/}; name=${name%.blood}
+        key=${keys[$src]:-}
+        if [[ -n $key && $FORCE != --force && -f $cache_dir/$name ]] &&
+           IFS= read -r previous < "$cache_dir/$name" && [[ $previous == "$key:PASS" ]]; then
+            hits["$src"]=1
+            continue
+        fi
+        pending+=("$src")
+    done
 
     # ── Per-test worker (runs in subshell via xargs) ──────────────────────
     _gt_worker() {
-        local src="$1" bin="$2" stdlib="$3" cache_dir="$4" results_dir="$5"
-        local name
-        name=$(basename "$src" .blood)
-        local rf="$results_dir/$name.result"
-        local of="$results_dir/$name.output"
+        local bin="$1" stdlib="$2" results_dir="$3" src="$4"
+        local name=${src##*/} header=''
+        name=${name%.blood}
+        local rf="$results_dir/$name.result" of="$results_dir/$name.output"
+        IFS= read -r header < "$src" || :
 
-        # Incremental: check source hash against cache
-        local src_hash
-        src_hash=$(md5sum "$src" | cut -d' ' -f1)
-        if [ -f "$cache_dir/$name" ]; then
-            local cached
-            cached=$(cat "$cache_dir/$name")
-            if [ "${cached%%:*}" = "$src_hash" ]; then
-                echo "CACHED_${cached#*:}" > "$rf"
-                return 0
-            fi
-        fi
-
-        # ── COMPILE_FAIL ──
-        if head -1 "$src" | grep -q '^// COMPILE_FAIL:'; then
-            local tmpdir stderr_file build_failed=0
-            tmpdir=$(mktemp -d)
+        # Only a compiler diagnostic counts as rejection. Missing tools, a
+        # timeout, a signal or a mismatched EXPECT are test failures.
+        if [[ $header == '// COMPILE_FAIL:'* ]]; then
+            local tmpdir stderr_file rc=0 pat line
+            tmpdir=$(mktemp -d) || return 1
             stderr_file="$tmpdir/stderr.txt"
-            # Try 'check' first (parse + typeck, no codegen) — covers most
-            # COMPILE_FAIL diagnostics quickly.
-            if ! timeout 30 "$bin" check "$src" --stdlib-path "$stdlib" \
-                    >/dev/null 2>"$stderr_file"; then
-                build_failed=1
-            else
-                # check passed; try full 'build' to catch codegen-time
-                # diagnostics (e.g. silent-miscompile guards introduced in
-                # S104-B that fire only when emitting LLVM IR).
-                if ! timeout 30 "$bin" build "$src" --build-dir "$tmpdir" \
-                        -o "$tmpdir/out" --stdlib-path "$stdlib" \
-                        >/dev/null 2>"$stderr_file"; then
-                    build_failed=1
-                fi
+            timeout 30 "$bin" check "$src" --stdlib-path "$stdlib" \
+                >/dev/null 2>"$stderr_file" || rc=$?
+            if (( rc == 0 )); then
+                # Some errors (e.g. E0806) only arise during codegen.
+                timeout 30 "$bin" build "$src" --no-cache --build-dir "$tmpdir" \
+                    -o "$tmpdir/out" --stdlib-path "$stdlib" \
+                    >/dev/null 2>"$stderr_file" || rc=$?
             fi
-            if [ "$build_failed" -eq 0 ]; then
-                echo "COMP_FAIL" > "$rf"
-                echo "(expected compile failure, but succeeded)" > "$of"
+            if (( rc != 1 )) || ! grep -Eq '(^|[[:space:]])error(\[E[0-9]+\])?:' "$stderr_file"; then
+                echo "(expected a compiler diagnostic, got exit $rc)" > "$of"
             else
-                local diag_ok=1
-                if grep -q '^// EXPECT: ' "$src"; then
-                    while IFS= read -r line; do
-                        local pat="${line#// EXPECT: }"
-                        if ! grep -qF "$pat" "$stderr_file"; then
-                            diag_ok=0
-                            break
-                        fi
-                    done < <(grep '^// EXPECT: ' "$src")
-                fi
-                if [ "$diag_ok" -eq 1 ]; then
-                    echo "PASS" > "$rf"
-                    echo "$src_hash:PASS" > "$cache_dir/$name"
-                else
-                    echo "PASS_DIAG" > "$rf"
-                    echo "$src_hash:PASS_DIAG" > "$cache_dir/$name"
-                fi
+                while IFS= read -r line || [[ -n $line ]]; do
+                    [[ $line == '// EXPECT: '* ]] || continue
+                    pat=${line#// EXPECT: }
+                    if ! grep -qF -- "$pat" "$stderr_file"; then
+                        printf '(missing diagnostic: %s)\n' "$pat" > "$of"
+                        break
+                    fi
+                done < "$src"
             fi
+            if [[ -e $of ]]; then echo COMP_FAIL > "$rf"; else echo PASS > "$rf"; fi
             rm -rf "$tmpdir"
             return 0
         fi
 
         # ── XFAIL ──
-        if head -1 "$src" | grep -q '^// XFAIL:'; then
+        if [[ $header == '// XFAIL:'* ]]; then
             echo "SKIP" > "$rf"
             return 0
         fi
@@ -821,7 +835,7 @@ do_test_golden() {
         local tmpdir
         tmpdir=$(mktemp -d)
         # Compile with timeout (prevents compiler hangs)
-        if ! timeout 30 "$bin" build "$src" --build-dir "$tmpdir" \
+        if ! timeout 30 "$bin" build "$src" --no-cache --build-dir "$tmpdir" \
                 -o "$tmpdir/out" --stdlib-path "$stdlib" >/dev/null 2>&1; then
             echo "COMP_FAIL" > "$rf"
             echo "(compile)" > "$of"
@@ -840,7 +854,7 @@ do_test_golden() {
 
         local exit_ok=0
         if [ "$effective_exit" = "nonzero" ]; then
-            [ "$exit_code" -ne 0 ] && exit_ok=1
+            if (( exit_code != 0 && (exit_code < 124 || exit_code > 127) )); then exit_ok=1; fi
         elif [ "$exit_code" = "$effective_exit" ]; then
             exit_ok=1
         fi
@@ -852,7 +866,6 @@ do_test_golden() {
 
         if [ "$exit_ok" -eq 1 ] && [ "$stdout_ok" -eq 1 ]; then
             echo "PASS" > "$rf"
-            echo "$src_hash:PASS" > "$cache_dir/$name"
         else
             echo "RUN_FAIL" > "$rf"
             {
@@ -873,49 +886,33 @@ do_test_golden() {
     }
     export -f _gt_worker
 
-    # ── Dispatch tests in parallel ────────────────────────────────────────
-    printf '%s\n' "${test_files[@]}" | \
-        xargs -P "$jobs" -I{} bash -c '_gt_worker "$@"' _ {} \
-            "$bin" "$STDLIB_PATH" "$cache_dir" "$results_dir" || true
+    # NUL-delimited filenames survive whitespace and apostrophes. No child
+    # process at all for an unchanged case, including during aggregation.
+    local dispatch_rc=0
+    if (( ${#pending[@]} )); then
+        printf '%s\0' "${pending[@]}" | xargs -0 -n 1 -P "$jobs" \
+            bash -c '_gt_worker "$@"' _ "$bin" "$STDLIB_PATH" "$results_dir" || dispatch_rc=$?
+    fi
 
-    # ── Aggregate results (in test-name order) ────────────────────────────
-    local pass=0 comp_fail=0 run_fail=0 skip=0 diag_miss=0 cached=0
-
+    local pass=0 comp_fail=0 run_fail=0 skip=0 cached=0 result rf of
     for src in "${test_files[@]}"; do
-        local name
-        name=$(basename "$src" .blood)
-        local rf="$results_dir/$name.result"
-
-        if [ ! -f "$rf" ]; then
-            fail "$name (no result — worker crashed?)"
-            comp_fail=$((comp_fail + 1))
+        name=${src##*/}; name=${name%.blood}
+        if [[ ${hits[$src]+yes} ]]; then
+            [ "$QUIET" = "--quiet" ] || ok "$name (cached)"
+            pass=$((pass + 1)); cached=$((cached + 1))
             continue
         fi
-
-        local result
-        result=$(cat "$rf")
-        local of="$results_dir/$name.output"
-
+        rf="$results_dir/$name.result"
+        of="$results_dir/$name.output"
+        result=''
+        if [[ -f $rf ]]; then IFS= read -r result < "$rf" || result=''; fi
         case "$result" in
             PASS)
                 [ "$QUIET" = "--quiet" ] || ok "$name"
                 pass=$((pass + 1))
-                ;;
-            PASS_DIAG)
-                [ "$QUIET" = "--quiet" ] || ok "$name (reject ok, diagnostic mismatch)"
-                pass=$((pass + 1))
-                diag_miss=$((diag_miss + 1))
-                ;;
-            CACHED_PASS)
-                [ "$QUIET" = "--quiet" ] || ok "$name (cached)"
-                pass=$((pass + 1))
-                cached=$((cached + 1))
-                ;;
-            CACHED_PASS_DIAG)
-                [ "$QUIET" = "--quiet" ] || ok "$name (cached, diagnostic mismatch)"
-                pass=$((pass + 1))
-                diag_miss=$((diag_miss + 1))
-                cached=$((cached + 1))
+                if [[ -n ${keys[$src]:-} ]]; then
+                    printf '%s:PASS\n' "${keys[$src]}" > "$cache_dir/$name"
+                fi
                 ;;
             COMP_FAIL)
                 local detail=""
@@ -935,7 +932,12 @@ do_test_golden() {
             SKIP)
                 skip=$((skip + 1))
                 ;;
+            *)
+                fail "$name (missing or invalid worker result)"
+                comp_fail=$((comp_fail + 1))
+                ;;
         esac
+        if [[ $result != PASS ]]; then rm -f -- "$cache_dir/$name"; fi
     done
 
     rm -rf "$results_dir"
@@ -944,10 +946,8 @@ do_test_golden() {
         "$pass" "$comp_fail" "$run_fail" "$skip" "$total"
     [ "$cached" -gt 0 ] && printf "  (cached: %d)" "$cached"
     printf "\n"
-    if [ "$diag_miss" -gt 0 ]; then
-        warn "Diagnostic mismatches: $diag_miss (compile-fail tests that reject correctly but emit wrong message)"
-    fi
-    [ "$((comp_fail + run_fail))" -eq 0 ] && return 0 || return 1
+    if (( dispatch_rc )); then fail "Golden worker dispatch failed (exit $dispatch_rc)"; fi
+    (( dispatch_rc == 0 && comp_fail == 0 && run_fail == 0 && pass + skip == total ))
 }
 
 do_test_golden_blood() {
@@ -1827,9 +1827,10 @@ case "${1:-status}" in
 
             do_build_blood_runtime
             do_build_first_gen "--timings"
-            do_test_golden "$BUILD_DIR/first_gen" || warn "first_gen golden: some tests failed (non-fatal for gate)"
+            # A fixed point cannot justify promoting a compiler that failed its tests.
+            FORCE=--force do_test_golden "$BUILD_DIR/first_gen"
             do_build_second_gen
-            do_test_golden "$BUILD_DIR/second_gen" || warn "second_gen golden: some tests failed (non-fatal for gate)"
+            FORCE=--force do_test_golden "$BUILD_DIR/second_gen"
             do_build_third_gen
         fi
 
