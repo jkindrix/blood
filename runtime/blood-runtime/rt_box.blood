@@ -176,25 +176,29 @@ pub fn rt_bool_to_string(val: bool) -> rt_string.FatStr {
 // { ptr, i64 } @char_to_string(i32)
 #[export_name = "char_to_string"]
 pub fn rt_char_to_string(ch: i32) -> rt_string.FatStr {
-    // Allocate small buffer, push char as UTF-8
     let addr: i64 = alloc.rt_blood_alloc_simple(4);
-    let mut len: i64 = 0;
+    let len = encode_utf8(ch, addr);
+    rt_string.FatStr { data: alloc.addr_to_ptr(addr), len: len }
+}
+
+// The caller supplies four writable bytes. Return the number written.
+fn encode_utf8(ch: i32, addr: i64) -> i64 {
     if ch < 128 {
         @unsafe { ptr_write_u8(addr as u64, ch as u8); }
-        len = 1;
+        1
     } else if ch < 2048 {
         @unsafe {
             ptr_write_u8(addr as u64, (192 + ch / 64) as u8);
             ptr_write_u8((addr + 1) as u64, (128 + ch % 64) as u8);
         }
-        len = 2;
+        2
     } else if ch < 65536 {
         @unsafe {
             ptr_write_u8(addr as u64, (224 + ch / 4096) as u8);
             ptr_write_u8((addr + 1) as u64, (128 + (ch / 64) % 64) as u8);
             ptr_write_u8((addr + 2) as u64, (128 + ch % 64) as u8);
         }
-        len = 3;
+        3
     } else {
         @unsafe {
             ptr_write_u8(addr as u64, (240 + ch / 262144) as u8);
@@ -202,9 +206,8 @@ pub fn rt_char_to_string(ch: i32) -> rt_string.FatStr {
             ptr_write_u8((addr + 2) as u64, (128 + (ch / 64) % 64) as u8);
             ptr_write_u8((addr + 3) as u64, (128 + ch % 64) as u8);
         }
-        len = 4;
+        4
     }
-    rt_string.FatStr { data: alloc.addr_to_ptr(addr), len: len }
 }
 
 // { ptr, i64 } @float_to_string(double) — minimal stub
@@ -236,15 +239,17 @@ pub fn rt_char_from_u32(cp: i32) -> i32 {
 // The public C ABI supplies a code point. Invalid scalars print nothing.
 fn write_scalar(ch: i32, newline: bool) {
     if rt_char_from_u32(ch) < 0 { return; }
-    let text = rt_char_to_string(ch);
-    let addr = alloc.ptr_to_addr(text.data);
+    // Borrow the stack slot directly: taking a copy's address can promote it
+    // to a tracked allocation. The encoder writes bytes, not a native integer.
+    let ref mut buf = @stack 0u32;
+    let addr = @unsafe { buf as *mut u32 as usize as i64 };
+    let len = encode_utf8(ch, addr);
     let mut pos: i64 = 0;
-    while pos < text.len {
-        let written = libc.sys_write(libc.STDOUT(), alloc.addr_to_cptr(addr + pos), (text.len - pos) as u64);
+    while pos < len {
+        let written = libc.sys_write(libc.STDOUT(), alloc.addr_to_cptr(addr + pos), (len - pos) as u64);
         if written <= 0 { break; }
         pos += written;
     }
-    alloc.rt_blood_free_simple(addr);
     if newline { print.print_str("\n"); }
 }
 
@@ -349,7 +354,7 @@ fn int_space(cp: i32) -> bool {
 // same unbuffered descriptor as read_line so the next read sees the next line.
 #[export_name = "read_int"]
 pub fn rt_read_int() -> i32 {
-    let byte = alloc.rt_blood_alloc_simple(1);
+    let ref mut byte = @stack 0u8;
     let mut negative = false;
     let mut signed = false;
     let mut digits = false;
@@ -360,11 +365,10 @@ pub fn rt_read_int() -> i32 {
     let mut needed: i32 = 0;
     let mut minimum: i32 = 0;
     loop {
-        let n = libc.sys_read(libc.STDIN(), alloc.addr_to_ptr(byte), 1);
+        let n = libc.sys_read(libc.STDIN(), byte as *mut u8, 1);
         if n < 0 { invalid = true; break; }
         if n == 0 { break; }
-        // SAFETY: exactly one byte was read into this live allocation.
-        let b = @unsafe { ptr_read_u8(byte as u64) } as i32;
+        let b = *byte as i32;
         if b == 10 { break; }
         if invalid { continue; }
         if needed > 0 {
@@ -394,7 +398,6 @@ pub fn rt_read_int() -> i32 {
             if value > 2147483648 { invalid = true; }
         } else { invalid = true; }
     }
-    alloc.rt_blood_free_simple(byte);
     if invalid || !digits || needed != 0 { return 0; }
     if negative { return (0i64 - value) as i32; }
     if value > 2147483647 { return 0; }
