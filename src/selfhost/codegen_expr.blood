@@ -2537,7 +2537,17 @@ pub fn emit_rvalue(
                 }
             }
             let tmp2 = ctx.fresh_temp_cg();
-            if !has_deref_projection {
+            if !has_deref_projection && place.is_static() {
+                // A static place is built on a dummy local id (local 0, the
+                // return place), so get_heap_gen_name below would read the
+                // _gen alloca of an unrelated allocation. Statics live for
+                // the whole program: emit the gen=0 sentinel instead.
+                ctx.write("  ");
+                ctx.write_cgname(&tmp2);
+                ctx.write(" = insertvalue { ptr, i32 } ");
+                ctx.write_cgname(&tmp1);
+                ctx.write(", i32 0, 1\n");
+            } else if !has_deref_projection {
                 match ctx.get_heap_gen_name(place.local) {
                     Option.Some(gen_name) => {
                         // Load generation from the _gen alloca
