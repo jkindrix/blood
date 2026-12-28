@@ -827,21 +827,26 @@ pub struct CheckResult {
 // Error Conversion Functions
 // ============================================================
 
+/// Root and imported files use the same parser codes and notes.
+fn convert_parse_error(code: &parser_base.ErrorCode, message: &String, span: common.Span, notes: &Vec<String>) -> error.CompileError {
+    let mut ce = error.CompileError.with_code(
+        error.CompilePhase.Parse,
+        message.clone(),
+        span,
+        common.make_string(parser_error_code(code)),
+    );
+    for i in 0usize..notes.len() {
+        ce.notes.push(notes[i].clone());
+    }
+    ce
+}
+
 /// Converts parser diagnostics to compile errors.
 pub fn convert_parse_errors(diagnostics: &Vec<parser_base.Diagnostic>) -> Vec<error.CompileError> {
     let mut errors = Vec.new();
     for i in 0usize..diagnostics.len() {
         let diag = &diagnostics[i];
-        let mut ce = error.CompileError.with_code(
-            error.CompilePhase.Parse,
-            diag.message.clone(),
-            diag.span,
-            common.make_string(parser_error_code(&diag.code)),
-        );
-        for ni in 0usize..diag.notes.len() {
-            ce.notes.push(diag.notes[ni].clone());
-        }
-        errors.push(ce);
+        errors.push(convert_parse_error(&diag.code, &diag.message, diag.span, &diag.notes));
     }
     errors
 }
@@ -886,14 +891,23 @@ pub fn convert_hir_diagnostics(diagnostics: &Vec<hir.Diagnostic>, module_names: 
     let mut errors = Vec.new();
     for i in 0usize..diagnostics.len() {
         let diag = &diagnostics[i];
-        let mut ce = error.CompileError.with_code(
-            error.CompilePhase.Lower,
-            diag.message.clone(),
-            diag.span,
-            common.make_string(hir_diagnostic_code(&diag.code)),
-        );
-        attach_source_file(&mut ce, module_names, diag.module_index);
-        errors.push(ce);
+        match &diag.origin {
+            &hir.DiagnosticOrigin.Lower(ref code) => {
+                let mut ce = error.CompileError.with_code(
+                    error.CompilePhase.Lower,
+                    diag.message.clone(),
+                    diag.span,
+                    common.make_string(hir_diagnostic_code(code)),
+                );
+                attach_source_file(&mut ce, module_names, diag.module_index);
+                errors.push(ce);
+            }
+            &hir.DiagnosticOrigin.Parse(ref code, ref path, ref notes) => {
+                let mut ce = convert_parse_error(code, &diag.message, diag.span, notes);
+                ce.file = Option.Some(path.clone());
+                errors.push(ce);
+            }
+        }
     }
     errors
 }

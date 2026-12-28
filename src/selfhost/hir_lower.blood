@@ -1258,10 +1258,9 @@ fn load_external_module(
     }
     @unsafe { LEM_T_PARSE_MS += blood_clock_millis() - t_parse; }
     if parse_result.errors.len() > 0 {
-        let mut msg = common.make_string("parse error in module '");
-        append_string(&mut msg, &module_name);
-        msg.push_str("'");
-        ctx.error(hir.DiagnosticCode.E0104, msg, span);
+        for i in 0usize..parse_result.errors.len() {
+            ctx.diagnostics.push(hir.Diagnostic.parse_error(&file_path, &parse_result.errors[i]));
+        }
         alloc_tag_set(0 as u64);
         return;
     }
@@ -1314,6 +1313,7 @@ fn load_external_module(
     // Phase 1: Register nested type names from the loaded module
     // This recursively loads sub-modules, which will be added to loaded_modules
     // BEFORE this module (post-order), ensuring dependencies are processed first in Phase 3a.
+    let first_diagnostic = ctx.diagnostics.len();
     let t_reg = blood_clock_millis();
     register_module_type_names(ctx, def_id, &program.declarations, cache);
 
@@ -1338,6 +1338,20 @@ fn load_external_module(
     // Add to loaded_modules AFTER sub-modules have been loaded (post-order).
     // This ensures Phase 3a processes dependencies before dependents.
     ctx.add_loaded_module(re_interned_name, def_id, common.make_string(file_path.as_str()));
+
+    // Only now is the module's index known. Children already claimed their
+    // own registration errors; parse failures carry their own file instead.
+    let module_index = ctx.loaded_modules.len() as u32;
+    for i in first_diagnostic..ctx.diagnostics.len() {
+        match &ctx.diagnostics[i].origin {
+            &hir.DiagnosticOrigin.Lower(_) => {
+                if ctx.diagnostics[i].module_index == 0 {
+                    ctx.diagnostics[i].module_index = module_index;
+                }
+            }
+            &hir.DiagnosticOrigin.Parse(_, _, _) => {}
+        }
+    }
 
     // Restore parent tag (or 0 if top-level)
     alloc_tag_set(0 as u64);
