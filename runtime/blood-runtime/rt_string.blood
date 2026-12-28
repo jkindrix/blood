@@ -314,8 +314,8 @@ pub fn rt_str_starts_with(s: &str, needle: &str) -> bool {
         let n_len: i64 = str_len(needle) % 4294967296;
         if n_len == 0 { return true; }
         if n_len > s_len { return false; }
-        let s_addr: i64 = alloc.ptr_to_addr(s as *const u8 as *mut u8);
-        let n_addr: i64 = alloc.ptr_to_addr(needle as *const u8 as *mut u8);
+        let s_addr: i64 = s as *const u8 as usize as i64;
+        let n_addr: i64 = needle as *const u8 as usize as i64;
         let mut i: i64 = 0;
         while i < n_len {
             let a: u8 = ptr_read_u8((s_addr + i) as u64);
@@ -335,8 +335,8 @@ pub fn rt_str_ends_with(s: &str, needle: &str) -> bool {
         let n_len: i64 = str_len(needle) % 4294967296;
         if n_len == 0 { return true; }
         if n_len > s_len { return false; }
-        let s_addr: i64 = alloc.ptr_to_addr(s as *const u8 as *mut u8);
-        let n_addr: i64 = alloc.ptr_to_addr(needle as *const u8 as *mut u8);
+        let s_addr: i64 = s as *const u8 as usize as i64;
+        let n_addr: i64 = needle as *const u8 as usize as i64;
         let offset: i64 = s_len - n_len;
         let mut i: i64 = 0;
         while i < n_len {
@@ -358,8 +358,8 @@ pub fn rt_str_contains(s: &str, needle: &str) -> bool {
         let n_len: i64 = str_len(needle) % 4294967296;
         if n_len == 0 { return true; }
         if n_len > s_len { return false; }
-        let s_addr: i64 = alloc.ptr_to_addr(s as *const u8 as *mut u8);
-        let n_addr: i64 = alloc.ptr_to_addr(needle as *const u8 as *mut u8);
+        let s_addr: i64 = s as *const u8 as usize as i64;
+        let n_addr: i64 = needle as *const u8 as usize as i64;
         let max_start: i64 = s_len - n_len;
         let mut i: i64 = 0;
         while i <= max_start {
@@ -440,10 +440,8 @@ pub fn rt_int_to_string(val: i32) -> FatStr {
 pub fn rt_blood_str_concat(a: &str, b: &str) -> FatStr {
     let a_len: i64 = str_len(a);
     let b_len: i64 = str_len(b);
-    let a_ptr: *mut u8 = @unsafe { a as *mut u8 };
-    let b_ptr: *mut u8 = @unsafe { b as *mut u8 };
-    let a_addr: i64 = alloc.ptr_to_addr(a_ptr);
-    let b_addr: i64 = alloc.ptr_to_addr(b_ptr);
+    let a_addr: i64 = @unsafe { a as *const u8 as usize as i64 };
+    let b_addr: i64 = @unsafe { b as *const u8 as usize as i64 };
     let total: i64 = a_len + b_len;
     let buf: i64 = alloc.rt_blood_alloc_simple(total);
     if a_len > 0 {

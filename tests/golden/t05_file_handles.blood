@@ -1,0 +1,68 @@
+// Test: file_open modes, descriptor I/O, close errors and byte sizes.
+// EXPECT: file handles ok
+fn check_handles(path: &str, buf: u64) -> i32 {
+    if file_size(path) != -1 { return 1; }
+    if file_open(path, "r") != -1 || file_open(path, "rw") != -1 { return 2; }
+    if file_open(path, "w+") != -1 || file_exists(path) { return 3; }
+    if file_open("", "w") != -1 || file_size("") != -1 { return 4; }
+    if file_close(-1) != -1 { return 5; }
+
+    let writer = file_open(path, "w");
+    if writer < 0 || file_size(path) != 0 { return 6; }
+    // A descriptor that overflows i32 must not close its low 32 bits.
+    if file_close(writer + 4294967296) != -1 { return 7; }
+    ptr_write_u8(buf, 65); // A
+    if file_write(writer + 4294967296, buf, 1) != -1 { return 27; }
+    if file_write(writer, buf, 1) != 1 || file_close(writer) != 0 { return 8; }
+    if file_close(writer) != -1 { return 9; }
+
+    let appender = file_open(path, "a");
+    if appender < 0 { return 10; }
+    ptr_write_u8(buf, 66); // B
+    if file_write(appender, buf, 1) != 1 || file_close(appender) != 0 { return 11; }
+    if file_size(path) != 2 || file_read_to_string(path) != "AB" { return 12; }
+
+    // Neither an embedded NUL nor an unknown mode may truncate the file.
+    let bad_path = str_concat(path, "\0suffix");
+    if file_open(bad_path, "w") != -1 || file_size(bad_path) != -1 { return 13; }
+    if file_open(path, "w\0") != -1 || file_size(path) != 2 { return 14; }
+
+    if file_exists(bad_path) || file_read_to_string(bad_path).len() != 0 { return 28; }
+    if file_write_string(bad_path, "wrong") || file_append_string(bad_path, "wrong") { return 29; }
+    if file_delete(bad_path) || file_read_to_string(path) != "AB" { return 30; }
+
+    let update = file_open(path, "rw");
+    if update < 0 || file_read(update + 4294967296, buf, 1) != -1 { return 31; }
+    if file_read(update, buf, 1) != 1 || ptr_read_u8(buf) != 65 { return 15; }
+    if file_write(update, buf, 1) != 1 || file_close(update) != 0 { return 16; }
+    if file_read_to_string(path) != "AA" { return 17; }
+
+    let reader = file_open(path, ""); // empty mode defaults to read-only
+    if reader < 0 || file_read(reader, buf, 1) != 1 { return 18; }
+    if file_write(reader, buf, 1) != -1 || file_close(reader) != 0 { return 19; }
+
+    let existing = file_open(path, "rw+");
+    if existing < 0 || file_close(existing) != 0 || file_size(path) != 2 { return 20; }
+    let truncate = file_open(path, "w");
+    if truncate < 0 || file_close(truncate) != 0 || file_size(path) != 0 { return 21; }
+    if !file_delete(path) { return 22; }
+    let created = file_open(path, "rw+");
+    if created < 0 || file_close(created) != 0 || file_size(path) != 0 { return 23; }
+    0
+}
+
+fn main() -> i32 {
+    // The golden runner gives each executable its own temporary directory.
+    let mut name = String.from(args_get(0));
+    name.push_str(".file..data");
+    let path = name.as_str();
+    if file_exists(path) { return 24; }
+    let buf = alloc(1);
+    if buf == 0 { return 25; }
+    let status = check_handles(path, buf);
+    free(buf);
+    if file_exists(path) && !file_delete(path) { return 26; }
+    if status != 0 { return status; }
+    println_str("file handles ok");
+    0
+}

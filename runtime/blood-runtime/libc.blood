@@ -73,6 +73,7 @@ bridge "C" LibcStr {
 }
 
 bridge "C" LibcFS {
+    fn unlink(path: *const u8) -> i32;
     fn getcwd(buf: *mut u8, size: u64) -> *mut u8;
     fn readlink(pathname: *const u8, buf: *mut u8, bufsiz: u64) -> i64;
     fn realpath(pathname: *const u8, resolved_path: *mut u8) -> *mut u8;
@@ -139,6 +140,7 @@ pub fn sys_strtod(nptr: *const u8, endptr: *mut u8) -> f64 { LibcStr.strtod(nptr
 
 // --- Filesystem ---
 pub fn sys_getcwd(buf: *mut u8, size: u64) -> *mut u8 { LibcFS.getcwd(buf, size) }
+pub fn sys_unlink(path: *const u8) -> i32 { LibcFS.unlink(path) }
 pub fn sys_readlink(pathname: *const u8, buf: *mut u8, bufsiz: u64) -> i64 { LibcFS.readlink(pathname, buf, bufsiz) }
 pub fn sys_realpath(pathname: *const u8, resolved_path: *mut u8) -> *mut u8 { LibcFS.realpath(pathname, resolved_path) }
 
@@ -163,6 +165,7 @@ pub fn sys_getrlimit(resource: i32, rlim: *mut u8) -> i32 { LibcRlimit.getrlimit
 pub fn sys_dl_iterate_phdr(callback: *const u8, data: *mut u8) -> i32 { LibcDL.dl_iterate_phdr(callback, data) }
 
 // --- Threads ---
+pub fn sys_sched_yield() -> i32 { LibcThread.sched_yield() }
 pub fn sys_pthread_create(thread: *mut u8, attr: *const u8, start: *const u8, arg: *mut u8) -> i32 { LibcThread.pthread_create(thread, attr, start, arg) }
 pub fn sys_pthread_join(thread: u64, retval: *mut u8) -> i32 { LibcThread.pthread_join(thread, retval) }
 

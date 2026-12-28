@@ -40,3 +40,32 @@ pub fn print_newline() {
     libc.sys_write(libc.STDOUT(), &nl as *const u8, 1);
 }
 
+#[no_mangle]
+pub fn print_bool(val: bool) {
+    let text = if val { "true" } else { "false" };
+    print_str(text);
+}
+
+// Promote f32 for printf's variadic arguments, keeping the Blood ABI at
+// the entry points. The f64 formatters in build_runtime.py flush stdout
+// before any subsequent write through print_str.
+#[no_mangle]
+pub fn print_f32(val: f32) {
+    print_f64(val as f64);
+}
+
+#[no_mangle]
+pub fn print_f32_prec(val: f32, prec: i32) {
+    print_f64_prec(val as f64, prec);
+}
+
+#[no_mangle]
+pub fn println_f32_prec(val: f32, prec: i32) {
+    println_f64_prec(val as f64, prec);
+}
+
+#[no_mangle]
+pub fn println_f64_prec(val: f64, prec: i32) {
+    print_f64_prec(val, prec);
+    print_str("\n");
+}

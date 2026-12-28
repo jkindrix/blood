@@ -1,0 +1,8 @@
+// COMPILE_FAIL: E0201
+// EXPECT: expected `i32`
+// EXPECT: found `u64`
+// Test: precision is an i32, not a platform-sized argument to the formatter.
+fn main() -> i32 {
+    print_f32_prec(1.0f32, 2u64);
+    0
+}

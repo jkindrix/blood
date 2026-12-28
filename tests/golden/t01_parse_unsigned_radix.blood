@@ -1,0 +1,19 @@
+// EXPECT: 255
+// EXPECT: 4294967295
+// EXPECT: 35
+// EXPECT: 5
+fn main() -> i32 {
+    println_int(parse_u8_radix("Ff", 16u32) as i32);
+    println_u64(parse_u32_radix("4294967295", 10u32) as u64);
+    println_int(parse_u8_radix("z", 36u32) as i32);
+    println_int(parse_u32_radix("+101", 2u32) as i32);
+    if parse_u8_radix("100", 16u32) != 0 { return 1; }
+    if parse_u32_radix("4294967296", 10u32) != 0 { return 2; }
+    if parse_u8_radix("1230", 3u32) != 0 { return 3; }
+    if parse_u32_radix("-3", 10u32) != 0 { return 4; }
+    if parse_u32_radix("1", 1u32) != 0 { return 5; }
+    if parse_u32_radix("1", 37u32) != 0 { return 6; }
+    if parse_u32_radix("", 16u32) != 0 { return 7; }
+    if parse_u8_radix("12 ", 10u32) != 0 { return 8; }
+    0
+}

@@ -134,12 +134,12 @@ pub fn rt_str_eq(a: &str, b: &str) -> bool {
         let a_len: i64 = str_len(a);
         let b_len: i64 = str_len(b);
         if a_len != b_len { return false; }
-        let a_ptr: *const u8 = a as *const u8;
-        let b_ptr: *const u8 = b as *const u8;
+        let a_addr: i64 = a as *const u8 as usize as i64;
+        let b_addr: i64 = b as *const u8 as usize as i64;
         let mut i: i64 = 0;
         while i < a_len {
-            let ca: u8 = ptr_read_u8((alloc.ptr_to_addr(a_ptr as *mut u8) + i) as u64);
-            let cb: u8 = ptr_read_u8((alloc.ptr_to_addr(b_ptr as *mut u8) + i) as u64);
+            let ca: u8 = ptr_read_u8((a_addr + i) as u64);
+            let cb: u8 = ptr_read_u8((b_addr + i) as u64);
             if ca != cb { return false; }
             i = i + 1;
         }
@@ -232,15 +232,36 @@ pub fn rt_char_from_u32(cp: i32) -> i32 {
     cp
 }
 
+// Reuse the UTF-8 encoder, rather than C putchar's one-byte conversion.
+// The public C ABI supplies a code point. Invalid scalars print nothing.
+fn write_scalar(ch: i32, newline: bool) {
+    if rt_char_from_u32(ch) < 0 { return; }
+    let text = rt_char_to_string(ch);
+    let addr = alloc.ptr_to_addr(text.data);
+    let mut pos: i64 = 0;
+    while pos < text.len {
+        let written = libc.sys_write(libc.STDOUT(), alloc.addr_to_cptr(addr + pos), (text.len - pos) as u64);
+        if written <= 0 { break; }
+        pos += written;
+    }
+    alloc.rt_blood_free_simple(addr);
+    if newline { print.print_str("\n"); }
+}
+
+#[export_name = "print_char"]
+pub fn rt_print_char(ch: i32) { write_scalar(ch, false); }
+
+#[export_name = "println_char"]
+pub fn rt_println_char(ch: i32) { write_scalar(ch, true); }
+
 // double @parse_f64({ ptr, i64 }) — null-terminate, call strtod
 #[export_name = "parse_f64"]
 pub fn rt_parse_f64(s: &str) -> f64 {
     let s_len: i64 = str_len(s);
-    let s_ptr: *mut u8 = @unsafe { s as *mut u8 };
     @unsafe {
         // Null-terminate the input string for strtod
         let buf: *mut u8 = libc.sys_calloc((s_len + 1) as u64, 1);
-        libc.sys_memmove(buf, s_ptr as *const u8, s_len as u64);
+        libc.sys_memmove(buf, s as *const u8, s_len as u64);
         let result: f64 = libc.sys_strtod(buf as *const u8, @unsafe { 0 as *mut u8 });
         result
     }
@@ -250,8 +271,7 @@ pub fn rt_parse_f64(s: &str) -> f64 {
 #[export_name = "parse_i64_radix"]
 pub fn rt_parse_i64_radix(s: &str, radix: i32) -> i64 {
     let s_len: i64 = str_len(s);
-    let s_ptr: *mut u8 = @unsafe { s as *mut u8 };
-    let ptr: i64 = alloc.ptr_to_addr(s_ptr);
+    let ptr: i64 = @unsafe { s as *const u8 as usize as i64 };
     let mut result: i64 = 0;
     let mut negative: i32 = 0;
     let mut i: i64 = 0;
@@ -290,6 +310,95 @@ pub fn rt_parse_i64_radix(s: &str, radix: i32) -> i64 {
     }
 
     if negative == 1 { 0 - result } else { result }
+}
+
+// Scalar parse builtins have no error channel. Return 0 on any invalid
+// byte, unsupported radix or overflow; never silently skip a digit.
+fn parse_unsigned(s: &str, radix: u32, maximum: i64) -> i64 {
+    if radix < 2 || radix > 36 { return 0; }
+    let bytes = s.as_bytes();
+    let base = radix as i64;
+    let mut value: i64 = 0;
+    for i in 0usize..bytes.len() {
+        let c = bytes[i];
+        if i == 0 && c == 43 { continue; } // optional leading +
+        let digit: i64 = if c >= 48 && c <= 57 { (c - 48) as i64 }
+            else if c >= 65 && c <= 90 { (c - 55) as i64 }
+            else if c >= 97 && c <= 122 { (c - 87) as i64 }
+            else { return 0; };
+        if digit >= base || value > (maximum - digit) / base { return 0; }
+        value = value * base + digit;
+    }
+    value
+}
+
+#[export_name = "parse_u8_radix"]
+pub fn rt_parse_u8_radix(s: &str, radix: u32) -> u8 { parse_unsigned(s, radix, 255) as u8 }
+
+#[export_name = "parse_u32_radix"]
+pub fn rt_parse_u32_radix(s: &str, radix: u32) -> u32 { parse_unsigned(s, radix, 4294967295) as u32 }
+
+// Unicode White_Space, matching the bootstrap reader's trimmed decimal input.
+fn int_space(cp: i32) -> bool {
+    (cp >= 9 && cp <= 13) || cp == 32 || cp == 133 || cp == 160 || cp == 5760
+        || (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239
+        || cp == 8287 || cp == 12288
+}
+
+// Read exactly one line, including malformed and overlong inputs. Use the
+// same unbuffered descriptor as read_line so the next read sees the next line.
+#[export_name = "read_int"]
+pub fn rt_read_int() -> i32 {
+    let byte = alloc.rt_blood_alloc_simple(1);
+    let mut negative = false;
+    let mut signed = false;
+    let mut digits = false;
+    let mut trailing = false;
+    let mut invalid = false;
+    let mut value: i64 = 0;
+    let mut cp: i32 = 0;
+    let mut needed: i32 = 0;
+    let mut minimum: i32 = 0;
+    loop {
+        let n = libc.sys_read(libc.STDIN(), alloc.addr_to_ptr(byte), 1);
+        if n < 0 { invalid = true; break; }
+        if n == 0 { break; }
+        // SAFETY: exactly one byte was read into this live allocation.
+        let b = @unsafe { ptr_read_u8(byte as u64) } as i32;
+        if b == 10 { break; }
+        if invalid { continue; }
+        if needed > 0 {
+            if b < 128 || b > 191 { invalid = true; continue; }
+            cp = cp * 64 + (b - 128);
+            needed -= 1;
+            if needed > 0 { continue; }
+            if cp < minimum { invalid = true; continue; }
+        } else if b < 128 { cp = b; }
+        else if b >= 194 && b <= 223 {
+            cp = b - 192; needed = 1; minimum = 128; continue;
+        } else if b >= 224 && b <= 239 {
+            cp = b - 224; needed = 2; minimum = 2048; continue;
+        } else {
+            // No four-byte Unicode whitespace or accepted decimal digits.
+            invalid = true; continue;
+        }
+        if int_space(cp) {
+            if signed && !digits { invalid = true; }
+            if digits { trailing = true; }
+        } else if !signed && !digits && (cp == 43 || cp == 45) {
+            signed = true;
+            negative = cp == 45;
+        } else if !trailing && cp >= 48 && cp <= 57 {
+            digits = true;
+            value = value * 10 + (cp - 48) as i64;
+            if value > 2147483648 { invalid = true; }
+        } else { invalid = true; }
+    }
+    alloc.rt_blood_free_simple(byte);
+    if invalid || !digits || needed != 0 { return 0; }
+    if negative { return (0i64 - value) as i32; }
+    if value > 2147483647 { return 0; }
+    value as i32
 }
 
 // { ptr, i64 } @read_line() — read a line from stdin
@@ -375,13 +484,13 @@ pub fn rt_blood_assert_eq_str(a: &str, b: &str) {
     if a_len != b_len {
         rt_panic.rt_panic("assertion failed: strings not equal");
     }
-    let a_ptr: *const u8 = @unsafe { a as *const u8 };
-    let b_ptr: *const u8 = @unsafe { b as *const u8 };
+    let a_addr: i64 = @unsafe { a as *const u8 as usize as i64 };
+    let b_addr: i64 = @unsafe { b as *const u8 as usize as i64 };
     let mut i: i64 = 0;
     while i < a_len {
         @unsafe {
-            let ca: u8 = ptr_read_u8((alloc.ptr_to_addr(a_ptr as *mut u8) + i) as u64);
-            let cb: u8 = ptr_read_u8((alloc.ptr_to_addr(b_ptr as *mut u8) + i) as u64);
+            let ca: u8 = ptr_read_u8((a_addr + i) as u64);
+            let cb: u8 = ptr_read_u8((b_addr + i) as u64);
             if ca != cb {
                 rt_panic.rt_panic("assertion failed: strings not equal");
             }

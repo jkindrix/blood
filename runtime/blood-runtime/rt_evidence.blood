@@ -57,19 +57,19 @@ static mut DEEP_CAP: i64 = 0;
 // ============================================================================
 
 fn read_i64(addr: i64) -> i64 {
-    @unsafe { ptr_read_i64(alloc.addr_to_ptr(addr)) }
+    @unsafe { ptr_read_i64(addr as u64) }
 }
 
 fn write_i64(addr: i64, val: i64) {
-    @unsafe { ptr_write_i64(alloc.addr_to_ptr(addr), val); }
+    @unsafe { ptr_write_i64(addr as u64, val); }
 }
 
 fn read_i32(addr: i64) -> i32 {
-    @unsafe { ptr_read_i32(alloc.addr_to_ptr(addr)) }
+    @unsafe { ptr_read_i32(addr as u64) }
 }
 
 fn write_i32(addr: i64, val: i32) {
-    @unsafe { ptr_write_i32(alloc.addr_to_ptr(addr), val); }
+    @unsafe { ptr_write_i32(addr as u64, val); }
 }
 
 // ============================================================================
