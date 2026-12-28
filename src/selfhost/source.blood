@@ -289,9 +289,7 @@ pub fn parent_dir(path: &str) -> String {
         common.make_string(".")
     } else {
         let mut result = String.new();
-        for j in 0usize..(last_sep as usize) {
-            result.push(bytes[j] as char);
-        }
+        common.append_utf8_range(&mut result, path, 0, last_sep as usize);
         result
     }
 }
@@ -309,11 +307,7 @@ pub fn file_name(path: &str) -> String {
 
     let start = if last_sep < 0 { 0usize } else { (last_sep as usize) + 1 };
     let mut result = String.new();
-    let mut j = start;
-    while j < bytes.len() {
-        result.push(bytes[j] as char);
-        j += 1;
-    }
+    common.append_utf8_range(&mut result, path, start, bytes.len());
     result
 }
 

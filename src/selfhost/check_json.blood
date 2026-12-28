@@ -25,9 +25,13 @@ pub fn format(filename: &str, success: bool, errors: &Vec<error.CompileError>, w
 }
 
 pub fn missing_input() -> String {
+    input_error("No source file specified")
+}
+
+pub fn input_error(message: &str) -> String {
     let mut errors: Vec<error.CompileError> = Vec.new();
     let warnings: Vec<error.CompileError> = Vec.new();
-    errors.push(error.CompileError.new(error.CompilePhase.Parse, common.make_string("No source file specified")));
+    errors.push(error.CompileError.new(error.CompilePhase.Parse, common.make_string(message)));
     format("", false, &errors, &warnings)
 }
 
@@ -148,20 +152,9 @@ fn quote(out: &mut String, value: &str) {
         } else {
             // String.push encodes a scalar, not a byte. Decode one UTF-8
             // sequence and replace malformed input rather than emitting it.
-            let count = if b < 0xE0 { 1usize } else if b < 0xF0 { 2usize } else { 3usize };
-            let mut cp = (b as u32) & (63u32 >> (count as u32));
-            let mut n: usize = 0;
-            while n < count && i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
-                cp = (cp << 6) | ((bytes[i] as u32) & 63);
-                i += 1;
-                n += 1;
-            }
-            let overlong = (count == 2 && cp < 0x800) || (count == 3 && cp < 0x10000);
-            let surrogate = cp >= 0xD800 && cp <= 0xDFFF;
-            if b < 0xC2 || b > 0xF4 || n != count || overlong || surrogate || cp > 0x10FFFF {
-                cp = 0xFFFD;
-            }
-            out.push(cp as char);
+            let start = i - 1;
+            while i < bytes.len() && bytes[i] >= 128 { i += 1; }
+            common.append_utf8_range(out, value, start, i);
         }
     }
     out.push('"');

@@ -286,6 +286,35 @@ pub fn make_string(s: &str) -> String {
     result
 }
 
+/// Append a byte range with UTF-8 boundaries. String.push accepts Unicode
+/// scalars, so a direct byte-to-char loop would double-encode non-ASCII text.
+pub fn append_utf8_range(out: &mut String, value: &str, start: usize, end: usize) {
+    let bytes = value.as_bytes();
+    let mut i = start;
+    while i < end && i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if b < 128 {
+            out.push(b as char);
+        } else {
+            let count = if b < 0xE0 { 1usize } else if b < 0xF0 { 2usize } else { 3usize };
+            let mut cp = (b as u32) & (63u32 >> (count as u32));
+            let mut n: usize = 0;
+            while n < count && i < end && i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                cp = (cp << 6) | ((bytes[i] as u32) & 63);
+                i += 1;
+                n += 1;
+            }
+            let overlong = (count == 2 && cp < 0x800) || (count == 3 && cp < 0x10000);
+            let surrogate = cp >= 0xD800 && cp <= 0xDFFF;
+            if b < 0xC2 || b > 0xF4 || n != count || overlong || surrogate || cp > 0x10FFFF {
+                cp = 0xFFFD;
+            }
+            out.push(cp as char);
+        }
+    }
+}
+
 /// Appends a u32 as decimal digits to a string.
 pub fn append_u32(s: &mut String, n: u32) {
     if n == 0 {

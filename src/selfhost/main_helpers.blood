@@ -691,7 +691,7 @@ pub fn generate_foreign_declarations(
 /// Create a directory (and parents) if it doesn't exist. Uses mkdir -p.
 pub fn ensure_dir(path: &str) {
     let mut cmd = String.new();
-    cmd.push_str("mkdir -p ");
+    cmd.push_str("mkdir -p -- ");
     shell_quote_into(&mut cmd, path);
     system(cmd.as_str());
 }
@@ -701,17 +701,16 @@ pub fn ensure_dir(path: &str) {
 pub fn shell_quote_into(out: &mut String, s: &str) {
     out.push('\'');
     let bytes = s.as_bytes();
+    let mut first: usize = 0;
     for i in 0usize..bytes.len() {
-        if bytes[i] == 39 { // single quote
-            // End current quoted segment, add escaped quote, resume quoting
-            out.push('\'');
-            out.push('\\');
-            out.push('\'');
-            out.push('\'');
-        } else {
-            out.push(bytes[i] as char);
+        if bytes[i] == 39 {
+            common.append_utf8_range(out, s, first, i);
+            out.push_str("'\\''");
+            first = i + 1;
         }
     }
+    if first == 0 { out.push_str(s); }
+    else { common.append_utf8_range(out, s, first, bytes.len()); }
     out.push('\'');
 }
 
@@ -742,11 +741,7 @@ pub fn file_stem(path: &String) -> String {
     // Extract stem
     let name_end: usize = if last_dot < (name_start as i32) { bytes.len() } else { last_dot as usize };
     let mut result = String.new();
-    i = name_start;
-    while i < name_end {
-        result.push(bytes[i] as char);
-        i += 1;
-    }
+    common.append_utf8_range(&mut result, path.as_str(), name_start, name_end);
     result
 }
 
@@ -810,9 +805,7 @@ pub fn strip_ll_ext(path: &String) -> String {
         }
         if matches {
             let mut result = String.new();
-            for j in 0usize..start {
-                result.push(bytes[j] as char);
-            }
+            common.append_utf8_range(&mut result, path.as_str(), 0, start);
             return result;
         }
     }

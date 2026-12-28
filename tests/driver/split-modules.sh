@@ -25,11 +25,11 @@ chmod +x llc-observe
 export LLC="$tmp/llc-observe"
 failed=0
 check() {
-    local label=$1 want=$2 dir=$3 src=$4
+    local label=$1 want=$2 dir=$3 src=$4 actual
     shift 4
     : > "$TRACE"
     if "$compiler" build "$src.blood" --split-modules --no-parallel --build-dir "$dir" -o "$dir/output.ll" "$@" >"$tmp/stdout" 2>"$tmp/stderr" &&
-       [[ $("$dir/output") == "$want" ]] && ! grep -q OVERLAP "$TRACE"; then
+       actual=$("$dir/output") && [[ $actual == "$want" ]] && ! grep -q OVERLAP "$TRACE"; then
         printf 'ok %s (llc calls: %s)\n' "$label" "$(wc -l < "$TRACE")"
     else
         printf 'FAIL %s\n' "$label" >&2; cat "$tmp/stderr" "$TRACE" >&2; failed=$((failed+1))

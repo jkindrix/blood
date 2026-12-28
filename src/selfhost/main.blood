@@ -12,7 +12,7 @@ module blood.main;
 // - print_str(&str) - print string without newline
 // - println_str(&str) - print string with newline
 // - file_write_string(&str, &str) -> bool - write string to file path
-// - file_append_string(&str, &str) -> i32 - append string to file path
+// - file_append_string(&str, &str) -> bool - append string to file path
 // - system(&str) -> i32 - run shell command
 
 mod common;
@@ -110,6 +110,12 @@ pub struct Args {
     pub timings: bool,
     /// Whether to skip the build cache.
     pub no_cache: bool,
+    /// Apply the opt-in scalar LLVM pass pipeline before object generation.
+    pub optimize_ir: bool,
+    /// Reject the remaining compatibility diagnostics in imported bodies.
+    pub strict_imports: bool,
+    /// Preserve the first command-line error, even if --json appears later.
+    pub usage_error: Option<String>,
     /// Whether to build in release mode (enables LLVM optimizations and strips symbols).
     pub release: bool,
     /// Whether to dump MIR for each function.
@@ -176,6 +182,9 @@ impl Args {
             json: false,
             timings: false,
             no_cache: false,
+            optimize_ir: false,
+            strict_imports: false,
+            usage_error: Option.None,
             release: false,
             dump_mir: false,
             dump_mir_filter: Option.None,
@@ -214,6 +223,9 @@ impl Args {
             json: false,
             timings: false,
             no_cache: false,
+            optimize_ir: false,
+            strict_imports: false,
+            usage_error: Option.None,
             release: false,
             dump_mir: false,
             dump_mir_filter: Option.None,
@@ -252,6 +264,9 @@ impl Args {
             json: false,
             timings: false,
             no_cache: false,
+            optimize_ir: false,
+            strict_imports: false,
+            usage_error: Option.None,
             release: false,
             dump_mir: false,
             dump_mir_filter: Option.None,
@@ -296,6 +311,27 @@ pub fn main() -> i32 {
     let args = parse_args_stub();
     if args.json && args.command != Command.Check {
         main_helpers.print_error("--json is only valid with check");
+        return 1;
+    }
+    match &args.usage_error {
+        &Option.Some(ref message) => {
+            if args.json {
+                let result = check_json.input_error(message.as_str());
+                println_str(result.as_str());
+            } else {
+                main_helpers.print_error(message.as_str());
+            }
+            return 1;
+        }
+        &Option.None => {}
+    }
+    if args.optimize_ir && args.command != Command.Build && args.command != Command.Run {
+        if args.json {
+            let result = check_json.input_error("--opt requires build or run");
+            println_str(result.as_str());
+        } else {
+            main_helpers.print_error("--opt requires build or run");
+        }
         return 1;
     }
     common.set_timings(args.timings && !args.json);
@@ -350,7 +386,12 @@ fn run_check(args: &Args) -> i32 {
 
             if !args.json { eprint_str("  Checking..."); }
             let stdlib_path = resolve_stdlib_path(args);
-            let result = driver.check_file(path.as_str(), stdlib_path);
+            let mut result = driver.check_file(path.as_str(), stdlib_path);
+            if args.strict_imports && result.warnings.len() > 0 {
+                for wi in 0usize..result.warnings.len() { result.errors.push(result.warnings[wi]); }
+                result.warnings = Vec.new();
+                result.success = false;
+            }
             let check_elapsed = blood_clock_millis() - check_start;
             if !args.json { eprint_str(" done\n"); }
             if !args.json && result.warnings.len() > 0 {
@@ -365,7 +406,7 @@ fn run_check(args: &Args) -> i32 {
                     eprint_str(formatted.as_str());
                     eprint_str("\n");
                 }
-                common.eprint_wrap_usize("warning: ", result.warnings.len(), " type error(s) in imported modules reported as warnings (issue #4); these will become errors\n");
+                common.eprint_wrap_usize("warning: ", result.warnings.len(), " imported module warning(s); use --strict-imports to reject them\n");
             }
 
             if args.json {
@@ -515,47 +556,6 @@ fn resolve_clang_tool() -> String {
     common.make_string("clang-18")
 }
 
-/// Choose backend inputs from the current frontend result, never a directory
-/// glob. In split mode wait for each bounded batch, even after a failed job.
-/// Each compiler command receives one complete, shell-quoted argument per path.
-fn compile_objects(args: &Args, tool: &str, ir: &str, modules: &Vec<String>) -> bool {
-    let mut cmd = String.new();
-    if modules.len() > 0 {
-        cmd.push_str("rc=0; pids=''; n=0; wait_batch() { for p in $pids; do wait \"$p\" || rc=1; done; pids=''; n=0; }; for f in");
-        for mi in 0usize..modules.len() {
-            cmd.push(' ');
-            main_helpers.shell_quote_into(&mut cmd, modules[mi].as_str());
-        }
-        cmd.push_str("; do o=\"${f%.ll}.o\"; ");
-        if !args.no_cache {
-            cmd.push_str("if [ -s \"$o\" ] && [ \"$o\" -nt \"$f\" ]; then continue; fi; ");
-        }
-        // Only publish a complete object; a failed backend must not leave a
-        // newer, truncated file that could pass the next timestamp check.
-        cmd.push_str("(tmp=\"$o.$$.tmp\"; ");
-        main_helpers.shell_quote_into(&mut cmd, tool);
-        cmd.push_str(" \"$f\"");
-    } else {
-        main_helpers.shell_quote_into(&mut cmd, tool);
-        cmd.push(' ');
-        main_helpers.shell_quote_into(&mut cmd, ir);
-    }
-    cmd.push_str(" -O");
-    push_usize(&mut cmd, args.opt_level as usize);
-    cmd.push_str(" -filetype=obj -relocation-model=pic -o ");
-    if modules.len() > 0 {
-        cmd.push_str("\"$tmp\" && test -s \"$tmp\" && mv -f -- \"$tmp\" \"$o\" || { rm -f -- \"$tmp\"; exit 1; }) & pids=\"$pids $!\"; n=$((n+1)); if [ \"$n\" -ge ");
-        if args.no_parallel { cmd.push('1'); } else { cmd.push('4'); }
-        cmd.push_str(" ]; then wait_batch; fi; done; wait_batch; exit \"$rc\"");
-    } else {
-        let input = common.make_string(ir);
-        let mut obj = main_helpers.strip_ll_ext(&input);
-        obj.push_str(".o");
-        main_helpers.shell_quote_into(&mut cmd, obj.as_str());
-    }
-    system(cmd.as_str()) == 0
-}
-
 /// Both build and run honor the same flags, object selection and exit checks.
 fn build_program(args: &Args, execute: bool) -> i32 {
     let path = match &args.source_file {
@@ -595,6 +595,10 @@ fn build_program(args: &Args, execute: bool) -> i32 {
         &EmitMode.Full => false,
         &EmitMode.Obj => false,
     };
+    if args.optimize_ir && !build_cache.optimize(ll_path.as_str(), &modules) {
+        main_helpers.print_error("LLVM opt failed; no executable produced");
+        return 1;
+    }
     if !execute || emit_ir {
         main_helpers.print_success("Wrote LLVM IR to: ");
         print_str(ll_path.as_str());
@@ -604,7 +608,8 @@ fn build_program(args: &Args, execute: bool) -> i32 {
 
     let llc_tool = resolve_llc_tool();
     let llc_start = blood_clock_millis();
-    if !compile_objects(args, llc_tool.as_str(), ll_path.as_str(), &modules) {
+    if !build_cache.compile_objects(llc_tool.as_str(), ll_path.as_str(), &modules,
+                                    args.opt_level, args.no_cache, args.no_parallel, args.timings) {
         main_helpers.print_error("llc failed to compile IR to object file");
         return 1;
     }
@@ -690,10 +695,14 @@ fn run_help(_args: &Args) -> i32 {
     help.push_str("    --mem-profile      Print per-phase memory diagnostics\n");
     help.push_str("    --alloc-profile    Print per-module allocation breakdown\n");
     help.push_str("    --hash-stats       Print hash table load factor diagnostics\n");
-    help.push_str("    --no-cache         Skip the build cache\n");
+    help.push_str("    --strict-imports   Treat imported body warnings as errors (check/build/run)\n");
+    help.push_str("    --opt              Run checked LLVM scalar passes (build/run only)\n");
     help.push_str("    --release          Build with -O2 and strip symbols\n");
     help.push_str("    -O0/-O1/-O2/-O3   Set optimization level (default: -O0)\n");
     help.push_str("    --build-dir <path> Build output directory (default: build/)\n");
+    help.push_str("    --split-modules    Compile each module to a separate object\n");
+    help.push_str("    --no-parallel      Serialize code generation and backend jobs\n");
+    help.push_str("    --no-cache         Do not reuse or record backend objects\n");
     help.push_str("    --emit <mode>      Stop early: 'llvm-ir' or 'obj'\n");
     help.push_str("    --sanitize=address Enable AddressSanitizer\n");
     help.push_str("\n");
@@ -1393,11 +1402,11 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
         if bytes.len() > 0 && bytes[0] == 45 { // '-'
             // Option flag
             if arg.as_str() == "-o" {
-                if i + 1 < argv.len() {
+                if i + 1 < argv.len() && !main_helpers.str_starts_with(&argv[i + 1], "-") {
                     i += 1;
                     args.output_file = Option.Some(argv[i].clone());
                 } else {
-                    main_helpers.print_error("missing value for -o");
+                    if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("missing value for -o")); }
                 }
             } else if arg.as_str() == "-v" {
                 args.verbose = true;
@@ -1410,19 +1419,23 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
             } else if arg.as_str() == "--no-cache" {
                 args.no_cache = true;
             } else if arg.as_str() == "--build-dir" {
-                if i + 1 < argv.len() {
+                if i + 1 < argv.len() && !main_helpers.str_starts_with(&argv[i + 1], "-") {
                     i += 1;
                     args.build_dir = Option.Some(argv[i].clone());
                 } else {
-                    main_helpers.print_error("missing value for --build-dir");
+                    if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("missing value for --build-dir")); }
                 }
             } else if arg.as_str() == "--stdlib-path" {
-                if i + 1 < argv.len() {
+                if i + 1 < argv.len() && !main_helpers.str_starts_with(&argv[i + 1], "-") {
                     i += 1;
                     args.stdlib_path = Option.Some(argv[i].clone());
                 } else {
-                    main_helpers.print_error("missing value for --stdlib-path");
+                    if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("missing value for --stdlib-path")); }
                 }
+            } else if arg.as_str() == "--strict-imports" {
+                args.strict_imports = true;
+            } else if arg.as_str() == "--opt" {
+                args.optimize_ir = true;
             } else if arg.as_str() == "--release" {
                 args.release = true;
                 args.opt_level = 2;
@@ -1438,7 +1451,7 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
                 args.emit_hashes = true;
             } else if arg.as_str() == "--emit" {
                 // Space-separated: --emit llvm-ir / --emit obj
-                if i + 1 < argv.len() {
+                if i + 1 < argv.len() && !main_helpers.str_starts_with(&argv[i + 1], "-") {
                     i += 1;
                     let emit_val = &argv[i];
                     if emit_val.as_str() == "llvm-ir" {
@@ -1446,10 +1459,10 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
                     } else if emit_val.as_str() == "obj" {
                         args.emit_mode = EmitMode.Obj;
                     } else {
-                        main_helpers.print_error("unknown --emit mode (expected 'llvm-ir' or 'obj')");
+                        if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("unknown --emit mode (expected 'llvm-ir' or 'obj')")); }
                     }
                 } else {
-                    main_helpers.print_error("missing value for --emit (expected 'llvm-ir' or 'obj')");
+                    if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("missing value for --emit (expected 'llvm-ir' or 'obj')")); }
                 }
             } else if arg.as_str() == "-O0" {
                 args.opt_level = 0;
@@ -1497,26 +1510,34 @@ pub fn parse_args(argc: i32, argv: &Vec<String>) -> Args {
             } else if arg.as_str() == "--include-ignored" {
                 args.test_include_ignored = true;
             } else if arg.as_str() == "--filter" {
-                if i + 1 < argv.len() {
+                if i + 1 < argv.len() && !main_helpers.str_starts_with(&argv[i + 1], "-") {
                     i += 1;
                     args.test_filter = Option.Some(argv[i].clone());
                 } else {
-                    main_helpers.print_error("missing value for --filter");
+                    if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("missing value for --filter")); }
                 }
             } else if arg.as_str() == "-F" {
-                if i + 1 < argv.len() {
+                if i + 1 < argv.len() && !main_helpers.str_starts_with(&argv[i + 1], "-") {
                     i += 1;
                     args.test_filter = Option.Some(argv[i].clone());
                 } else {
-                    main_helpers.print_error("missing value for -F");
+                    if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("missing value for -F")); }
                 }
             } else if main_helpers.str_starts_with(arg, "--filter=") {
                 args.test_filter = Option.Some(main_helpers.substr_after(arg, 9));
+            } else if arg.as_str() == "--help" || arg.as_str() == "-h" {
+                args.command = Command.Help;
+            } else if args.usage_error.is_none() {
+                let mut message = common.make_string("unsupported option: ");
+                message.push_str(arg.as_str());
+                args.usage_error = Option.Some(message);
             }
         } else {
             // Positional argument (source file)
             if args.source_file.is_none() {
                 args.source_file = Option.Some(arg.clone());
+            } else if args.command == Command.Check || args.command == Command.Build {
+                if args.usage_error.is_none() { args.usage_error = Option.Some(common.make_string("expected one source file")); }
             }
         }
         i += 1;
@@ -1668,43 +1689,6 @@ fn collect_generic_metadata(lower_result: &hir_lower_ctx.LowerResult) -> Generic
     }
 }
 
-/// Incremental-build hook: if the cached fn-signatures file exists and some
-/// modules are unchanged (skip_modules has at least one `true`), load the
-/// signatures into the codegen context and return true. Otherwise, clear
-/// skip_modules (force full codegen for all modules) and return false.
-///
-/// Extracted from compile_file_streaming in session 6.
-fn try_load_incremental_sigs(
-    ctx: &mut codegen_ctx.CodegenCtx,
-    skip_modules: &mut Vec<bool>,
-    sigs_path: &str,
-    module_count: usize,
-) -> bool {
-    if skip_modules.len() == 0 {
-        return false;
-    }
-    let mut changed_count: usize = 0;
-    for si in 0usize..skip_modules.len() {
-        if !skip_modules[si] {
-            changed_count += 1;
-        }
-    }
-    if changed_count < skip_modules.len() && file_exists(sigs_path) {
-        let sigs_data: &str = file_read_to_string(sigs_path);
-        if sigs_data.len() > 0 {
-            ctx.load_fn_signatures(sigs_data);
-            common.eprint_wrap_usize("\n  [incremental: ", changed_count, "/");
-            common.eprint_wrap_usize("", module_count, " modules changed]");
-            return true;
-        }
-    }
-    // Cache miss or nothing to skip — force full codegen for all modules.
-    for si in 0usize..skip_modules.len() {
-        skip_modules[si] = false;
-    }
-    false
-}
-
 /// Generates vtables for dyn Trait dispatch and writes them + VFT metadata
 /// comments to the codegen ctx output buffer. Called after the ADT registry
 /// and def_name passes are complete.
@@ -1767,27 +1751,6 @@ struct CodegenWorkList {
     /// for kind=2 return clause body calls (avoids def_name collision with
     /// register_all_item_names).
     body_id_to_name: Vec<main_handler.BodyIdNameEntry>,
-}
-
-/// Scans all HIR bodies and builds a work list of functions to codegen.
-/// Finds the FnSig for a body by scanning items for a matching body_id.
-fn find_fn_sig_for_body(items: &Vec<hir_lower_ctx.ItemEntry>, body_id: hir_def.BodyId) -> Option<hir_item.FnSig> {
-    for j in 0usize..items.len() {
-        match &items[j].item.kind {
-            &hir_item.ItemKind.Fn(ref fn_def) => {
-                match &fn_def.body_id {
-                    &Option.Some(ref bid) => {
-                        if bid.index == body_id.index {
-                            return Option.Some(fn_def.sig);
-                        }
-                    }
-                    &Option.None => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    Option.None
 }
 
 /// For handler op bodies, finds the original effect operation DefId from the HIR.
@@ -2218,7 +2181,6 @@ fn codegen_pass2(
     next_mono_def_id_in: u32,
     type_generic_fn_set: &Vec<u32>,
     type_generic_calls: &Vec<common.TypeGenericCallInfo>,
-    skip_modules: &Vec<bool>,
 ) -> CodegenPass2Result {
     let mut all_mono_requests: Vec<mir_lower_ctx.MonoRequest> = Vec.new();
     let mut next_mono_def_id: u32 = next_mono_def_id_in;
@@ -2253,9 +2215,11 @@ fn codegen_pass2(
     //   const_generic_body_ids in build_codegen_worklist).
     // ================================================================
     let has_generics = has_const_generics;
-    // Parallel codegen: enabled for non-incremental clean builds without split-modules.
-    let use_parallel = total_items > 200 && !has_generics
-        && skip_modules.len() == 0 && !args.dump_mir && !args.validate_mir
+    // No frontend work item has been skipped. The backend can reuse exact objects.
+    // A split build must not skip the sequential MIR checks. LLVM object
+    // generation can still run in parallel after validation completes.
+    let use_parallel = total_items > 200 && !has_generics && !args.split_modules
+        && !args.dump_mir && !args.validate_mir
         && !args.alloc_profile && !args.no_parallel;
     if use_parallel {
         let num_workers: usize = 4;
@@ -2534,7 +2498,7 @@ fn codegen_pass2(
 
         // Merge: write all worker outputs to the main output file (in order)
         for w in 0usize..num_workers {
-            file_append_string(output_path, worker_outputs[w].as_str());
+            if !file_append_string(output_path, worker_outputs[w].as_str()) { ctx.write_failed = true; }
         }
 
         // Merge worker string tables into the main ctx.
@@ -2590,7 +2554,18 @@ fn codegen_pass2(
         for w in 0usize..num_workers {
             let wctx = &worker_ctxs[w];
             for fi in 0usize..wctx.fn_ptr_wrapper_defs.len() {
-                ctx.fn_ptr_wrapper_defs.push(wctx.fn_ptr_wrapper_defs[fi].clone());
+                // Multiple workers may independently request the same wrapper.
+                // Only coalesce byte-identical definitions; unlike a linker's
+                // weak-symbol rule, this cannot hide a signature disagreement.
+                let candidate = &wctx.fn_ptr_wrapper_defs[fi];
+                let mut present = false;
+                for wi in 0usize..ctx.fn_ptr_wrapper_defs.len() {
+                    if candidate.as_str() == ctx.fn_ptr_wrapper_defs[wi].as_str() {
+                        present = true;
+                        break;
+                    }
+                }
+                if !present { ctx.fn_ptr_wrapper_defs.push(candidate.clone()); }
             }
         }
 
@@ -2760,8 +2735,6 @@ fn codegen_pass2(
     let mut fn_ir_sizes: Vec<usize> = Vec.new();
     let mut fn_ir_names: Vec<String> = Vec.new();
 
-    let mut skipped_count: usize = 0;
-
     // Perf diagnostics (Rev 4 instrumentation — permanent):
     // Sub-phase totals across all functions in codegen pass 2. Printed at
     // end. Lets future regressions in any sub-phase be immediately visible
@@ -2771,20 +2744,9 @@ fn codegen_pass2(
     let mut t_bc01_scan_total: u64 = 0;
     let mut t_init_lin_total: u64 = 0;
     let mut t_codegen_total: u64 = 0;
-    let mut t_cache_check_total: u64 = 0;
 
     for i in 0usize..total_items {
         let work = &worklist.items[i];
-
-        // Skip unchanged modules — their cached .ll and .o are still valid.
-        // Signatures for skipped functions are loaded from the fn_sigs cache.
-        if skip_modules.len() > 0 {
-            let mi = work.module_index as usize;
-            if mi < skip_modules.len() && skip_modules[mi] {
-                skipped_count += 1;
-                continue;
-            }
-        }
 
         if common.timings() && i % 500 == 0 {
             main_helpers.eprint_label_usize("\n  [fn ", i);
@@ -2794,42 +2756,6 @@ fn codegen_pass2(
 
         let body_entry = &lower_result.bodies[work.body_idx];
         let hir_body = &body_entry.body;
-
-        // Per-function content hash skip (in split-modules mode only).
-        // If the function's canonical AST hash is unchanged from the cached value,
-        // reuse the cached IR fragment instead of re-doing MIR lowering + codegen.
-        let t_cache_start = blood_clock_millis();
-        if args.split_modules && !args.no_cache {
-            let fn_sig_opt = find_fn_sig_for_body(&lower_result.items, body_entry.body_id);
-            match &fn_sig_opt {
-                &Option.Some(ref sig) => {
-                    let hash = content_hash.hash_fn_body(hir_body, sig);
-                    let hex = content_hash.hash_to_hex(&hash);
-                    let mut cache_dir = main_helpers.strip_filename(output_path);
-                    cache_dir.push_str("/.content_hashes");
-                    let mut hash_path = common.make_string(cache_dir.as_str());
-                    hash_path.push('/');
-                    hash_path.push_str(work.fn_name.as_str());
-                    hash_path.push_str(".hash");
-                    let mut ir_path = common.make_string(cache_dir.as_str());
-                    ir_path.push('/');
-                    ir_path.push_str(work.fn_name.as_str());
-                    ir_path.push_str(".ir");
-                    if file_exists(hash_path.as_str()) && file_exists(ir_path.as_str()) {
-                        let cached_hex: &str = file_read_to_string(hash_path.as_str());
-                        if cached_hex == hex.as_str() {
-                            let cached_ir: &str = file_read_to_string(ir_path.as_str());
-                            file_append_string(output_path, cached_ir);
-                            skipped_count += 1;
-                            continue;
-                        }
-                    }
-                }
-                &Option.None => {}
-            }
-        }
-
-        t_cache_check_total += blood_clock_millis() - t_cache_start;
 
         // Activate MIR region ON TOP of the codegen_region stack.
         // MIR lowering allocations go here, then we pop so codegen uses
@@ -3189,10 +3115,13 @@ fn codegen_pass2(
             fn_ir_names.push(common.make_string(work.fn_name.as_str()));
             region_activate(fn_temp_region);
         }
-        file_append_string(output_path, fn_ir.as_str());
+        if !file_append_string(output_path, fn_ir.as_str()) { ctx.write_failed = true; }
 
+        // Only named functions have complete cross-module declarations.
+        if work.module_index != 0 && mir_result.closure_names.len() > 0 {
+            ctx.needs_monolith = true;
+        }
         // Generate closure and inline handler bodies discovered during MIR lowering
-        let mut combined_ir = common.make_string(fn_ir.as_str());
         let mut cli: usize = 0;
         while cli < mir_result.closure_names.len() && cli < mir_result.closure_mir.len() {
             let cname = &mir_result.closure_names[cli];
@@ -3216,8 +3145,7 @@ fn codegen_pass2(
             }
 
             let closure_ir = codegen.generate_function_with_ctx(ctx, cbody, cname.as_str(), work.module_index, mc2);
-            file_append_string(output_path, closure_ir.as_str());
-            combined_ir.push_str(closure_ir.as_str());
+            if !file_append_string(output_path, closure_ir.as_str()) { ctx.write_failed = true; }
 
             if is_inline_hop {
                 ctx.is_handler_op = false;
@@ -3226,33 +3154,6 @@ fn codegen_pass2(
             cli += 1;
         }
         t_codegen_total += blood_clock_millis() - t_codegen_start;
-
-        // Save per-function content hash + IR to cache (for future skip)
-        let t_cache_save_start = blood_clock_millis();
-        if args.split_modules && !args.no_cache {
-            let fn_sig_opt2 = find_fn_sig_for_body(&lower_result.items, body_entry.body_id);
-            match &fn_sig_opt2 {
-                &Option.Some(ref sig) => {
-                    let hash = content_hash.hash_fn_body(hir_body, sig);
-                    let hex = content_hash.hash_to_hex(&hash);
-                    let mut cache_dir = main_helpers.strip_filename(output_path);
-                    cache_dir.push_str("/.content_hashes");
-                    main_helpers.ensure_dir(cache_dir.as_str());
-                    let mut hash_path = common.make_string(cache_dir.as_str());
-                    hash_path.push('/');
-                    hash_path.push_str(work.fn_name.as_str());
-                    hash_path.push_str(".hash");
-                    file_write_string(hash_path.as_str(), hex.as_str());
-                    let mut ir_path = common.make_string(cache_dir.as_str());
-                    ir_path.push('/');
-                    ir_path.push_str(work.fn_name.as_str());
-                    ir_path.push_str(".ir");
-                    file_write_string(ir_path.as_str(), combined_ir.as_str());
-                }
-                &Option.None => {}
-            }
-        }
-        t_cache_check_total += blood_clock_millis() - t_cache_save_start;
 
         // Deactivate and reset temp region — reclaims all per-function temporaries.
         ctx.fn_temp_region = 0 as u64;
@@ -3283,7 +3184,6 @@ fn codegen_pass2(
     // any individual phase are immediately visible in build output.
     if common.timings() {
         main_helpers.eprint_label_usize("\n  [codegen pass2] functions=", total_items);
-        main_helpers.eprint_label_u64(" cache_ms=", t_cache_check_total);
         main_helpers.eprint_label_u64(" mir_lower_ms=", t_mir_lower_total);
         main_helpers.eprint_label_u64(" bc01_ms=", t_bc01_scan_total);
         main_helpers.eprint_label_u64(" init_lin_ms=", t_init_lin_total);
@@ -3353,10 +3253,6 @@ fn codegen_pass2(
         main_helpers.eprint_label_u64(" float_fires=", typeck_driver.numeric_default_fires_float());
         eprint_str("\n");
 
-        if skipped_count > 0 {
-            main_helpers.eprint_label_usize("\n  [skipped ", skipped_count);
-            eprint_str(" cached fns]");
-        }
     }
 
     // Report top functions by IR size if --alloc-profile
@@ -3647,23 +3543,6 @@ fn mem_profile_at(args: &Args, label: &str, parse_region: u64, hir_region: u64, 
     }
 }
 
-/// Check the build cache for a matching compiled IR and, if found, copy it
-/// to the output path. Returns true on cache hit (caller should return true
-/// immediately), false if no cache hit (caller should proceed with compilation).
-fn try_load_cached_ir(output_path: &str, cache_dir: &str, source_hash: u64) -> bool {
-    if source_hash == 0 { return false; }
-    let cached_path = build_cache.cache_ll_path(cache_dir, source_hash);
-    if !file_exists(cached_path.as_str()) { return false; }
-    let cached_content: &str = file_read_to_string(cached_path.as_str());
-    file_write_string(output_path, cached_content);
-    if common.timings() {
-        eprint_str("[CACHE HIT] ");
-        eprint_str(output_path);
-        eprint_str("\n");
-    }
-    true
-}
-
 /// Read the source file at `path` and return its content, or print an error
 /// and return None on failure.
 fn read_source_or_error(path: &str) -> Option<String> {
@@ -3694,16 +3573,6 @@ fn has_error_level(diagnostics: &Vec<hir.Diagnostic>) -> bool {
     false
 }
 
-/// Stores the compiled .ll file in the build cache, keyed by source_hash.
-/// No-op if source_hash is 0 (caching disabled).
-fn store_cached_ir(output_path: &str, cache_dir: &str, source_hash: u64) {
-    if source_hash != 0 {
-        let cached_path = build_cache.cache_ll_path(cache_dir, source_hash);
-        let compiled_ir: &str = file_read_to_string(output_path);
-        file_write_string(cached_path.as_str(), compiled_ir);
-    }
-}
-
 /// Print " FAILED\n", format errors via ErrorReporter, print them. Used by
 /// each phase (parse / HIR / typeck) at the error-cleanup boundary. Does NOT
 /// handle region cleanup — callers must destroy regions themselves because
@@ -3727,7 +3596,7 @@ fn report_module_warnings(source: &str, path: &str, typeck_result: &typeck_drive
         eprint_str(formatted.as_str());
         eprint_str("\n");
     }
-    common.eprint_wrap_usize("warning: ", warnings.len(), " type error(s) in imported modules reported as warnings (issue #4); these will become errors\n");
+    common.eprint_wrap_usize("warning: ", warnings.len(), " imported module warning(s); use --strict-imports to reject them\n");
 }
 
 /// Collect all static def_ids from the LowerResult items list. Used to
@@ -3951,22 +3820,7 @@ fn destroy_compilation_regions(fn_temp_region: u64, codegen_region: u64, hir_reg
 fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inputs: &mut Vec<String>) -> bool {
     let compile_start = blood_clock_millis();
 
-    // === Build cache check ===
     let base_dir = source.parent_dir(path);
-    // A cached monolith cannot stand in for per-module files, hashes or
-    // requested diagnostics. In particular, a new build directory has none.
-    let use_ir_cache = !args.no_cache && !args.split_modules && !args.emit_hashes
-        && !args.dump_mir && !args.dump_types && !args.dump_layouts && !args.trace_codegen
-        && !args.validate_mir && !args.vft_dispatch && !args.mem_profile && !args.alloc_profile;
-    let cache_dir = if use_ir_cache { build_cache.ensure_cache_dir(base_dir.as_str()) } else { String.new() };
-    let exe_path: &str = args_get(0);
-    let source_hash: u64 = if !use_ir_cache { 0 as u64 } else {
-        build_cache.try_cache(base_dir.as_str(), path, exe_path)
-    };
-
-    if try_load_cached_ir(output_path, cache_dir.as_str(), source_hash) {
-        return true;
-    }
 
     // Phase 1: Read source file (global allocator — small)
     let content = match read_source_or_error(path) {
@@ -4066,18 +3920,11 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
 
     mem_profile_at(args, "After parse+ast_region destroy", 0 as u64, hir_region, 0 as u64);
 
-    // === Incremental: compute skip_modules before typeck ===
-    // Per-module hash comparison determines which external modules are unchanged.
-    // Unchanged modules can be skipped in both typeck Phase 2b and codegen Pass 2.
-    let mut skip_modules: Vec<bool> = Vec.new();
+    // Always perform the semantic passes. A local source hash cannot prove
+    // the identity of imported layouts, symbol numbers or diagnostics.
+    let skip_modules: Vec<bool> = Vec.new();
     let module_count = lower_result.module_names.len();
     let inc_build_dir = resolve_build_dir(args);
-    let mut hash_dir = common.make_string(inc_build_dir.as_str());
-    hash_dir.push_str("/obj/.hashes");
-
-    if args.split_modules && !args.no_cache && module_count > 1 {
-        skip_modules = compute_skip_modules(&lower_result.module_names, path, base_dir.as_str(), exe_path, hash_dir.as_str(), inc_build_dir.as_str());
-    }
 
     // === Type Check Phase (typeck_region on top of hir_region) ===
     // Typeck allocations go to a separate region so they can be freed after
@@ -4090,7 +3937,14 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
     region_activate(hir_region);
     region_activate(typeck_region);
 
-    let typeck_result = typeck_driver.check_lower_result(&lower_result, &skip_modules, expanded_source.as_str());
+    let mut typeck_result = typeck_driver.check_lower_result(&lower_result, &skip_modules, expanded_source.as_str());
+    if args.strict_imports && typeck_result.module_warnings.len() > 0 {
+        for wi in 0usize..typeck_result.module_warnings.len() {
+            typeck_result.errors.push(typeck_result.module_warnings[wi]);
+        }
+        typeck_result.module_warnings = Vec.new();
+        typeck_result.success = false;
+    }
     let typeck_elapsed = blood_clock_millis() - typeck_start;
     if !typeck_result.success {
         let type_errors = driver.convert_type_errors(&typeck_result.errors, &lower_result.module_names);
@@ -4142,16 +3996,28 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
             } else {
                 main_helpers.file_stem(&lower_result.module_names[mi])
             };
-            stem.push_str(".ll");
-            split_inputs.push(source.join_path(obj_dir.as_str(), stem.as_str()));
-        }
-        build_cache.sort_strings(split_inputs);
-        for idx in 1usize..split_inputs.len() {
-            if split_inputs[idx - 1].as_str() == split_inputs[idx].as_str() {
-                main_helpers.print_error("duplicate output name in --split-modules; use a monolithic build");
-                region_destroy(hir_region);
-                return false;
+            // Namespace trees (mod.blood) can contribute unnamed trait
+            // shims that the splitter cannot declare across units yet.
+            // Keep the complete IR rather than attempting a partial link.
+            if stem.as_str() == "mod" {
+                eprint_str("  Using one LLVM unit for nested module roots\n");
+                *split_inputs = Vec.new();
+                break;
             }
+            let mut file = source.join_path(obj_dir.as_str(), stem.as_str());
+            file.push_str(".ll");
+            // Multiple import directories can contain the same stem. An identifier
+            // cannot contain a dot, so the numeric suffix is unambiguous.
+            for old in 0usize..split_inputs.len() {
+                if split_inputs[old].as_str() == file.as_str() {
+                    stem.push('.');
+                    push_usize(&mut stem, mi);
+                    stem.push_str(".ll");
+                    file = source.join_path(obj_dir.as_str(), stem.as_str());
+                    break;
+                }
+            }
+            split_inputs.push(file);
         }
     }
 
@@ -4204,11 +4070,6 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
     let codegen_region = region_create(33554432, 17179869184);
     region_activate(codegen_region);
 
-    // Incremental: load cached fn_sigs for codegen. Returns (sigs_path, active).
-    let mut sigs_path = common.make_string(inc_build_dir.as_str());
-    sigs_path.push_str("/obj/.fn_sigs");
-    let incremental_active = try_load_incremental_sigs(&mut ctx, &mut skip_modules, sigs_path.as_str(), module_count);
-
     // Pass 2: MIR lowering + codegen, writing each function's IR directly to file.
     ctx.flush_write_buffer();
     if common.timings() { eprint_str("[pass2_start]"); }
@@ -4217,7 +4078,6 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
         generics.has_const_generics, &generics.const_generic_fn_set, &generics.const_generic_param_counts,
         &generics.turbofish_const_args, 0,
         &generics.type_generic_fn_set, &typeck_result.type_generic_calls,
-        &skip_modules,
     );
     if common.timings() { eprint_str("[pass2_done]"); }
 
@@ -4241,6 +4101,12 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
     finalize_codegen_passes(&mut ctx, &worklist, &handler_info, &lower_result);
     let codegen_elapsed = blood_clock_millis() - codegen_start;
     eprint_str(" done\n");
+
+    if ctx.write_failed {
+        main_helpers.print_error("failed to write LLVM IR");
+        destroy_compilation_regions(pass2_result.fn_temp_region, codegen_region, hir_region);
+        return false;
+    }
 
     // Abort build if codegen recorded any error. Every `codegen_error` call
     // sets `ctx.has_fatal_codegen_error`. The IR contains a placeholder for
@@ -4267,23 +4133,18 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
 
     // Split monolithic IR into per-module files (if requested).
     // Must happen before region destroys — ctx.fn_signatures are in codegen_region.
+    if split_inputs.len() > 0 && ctx.needs_monolith {
+        // Preserve correctness for wrappers and closure bodies absent from
+        // the named worklist. Never compile a partial unit or include old .o files.
+        eprint_str("  Using one LLVM unit for generated closure or wrapper bodies\n");
+        *split_inputs = Vec.new();
+    }
     if split_inputs.len() > 0 {
-        let split_build_dir = resolve_build_dir(args);
-        split_and_save_module_artifacts(
-            output_path,
-            &worklist,
-            &lower_result.module_names,
-            &ctx,
-            split_build_dir.as_str(),
-            incremental_active,
-            &skip_modules,
-            sigs_path.as_str(),
-            hash_dir.as_str(),
-            path,
-            base_dir.as_str(),
-            exe_path,
-            !args.no_cache,
-        );
+        if !split_monolithic_to_modules(output_path, &worklist, &*split_inputs, &ctx, inc_build_dir.as_str()) {
+            main_helpers.print_error("failed to write per-module LLVM IR");
+            destroy_compilation_regions(pass2_result.fn_temp_region, codegen_region, hir_region);
+            return false;
+        }
     }
 
     mem_profile_at(args, "After codegen complete", 0 as u64, hir_region, codegen_region);
@@ -4291,9 +4152,9 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
     destroy_compilation_regions(pass2_result.fn_temp_region, codegen_region, hir_region);
     mem_profile_at(args, "After all regions destroyed", 0 as u64, 0 as u64, 0 as u64);
 
-    // === Store in cache ===
-    store_cached_ir(output_path, cache_dir.as_str(), source_hash);
-
+    // Link order follows the C-locale object list used by the seed. Sort
+    // outside the released codegen region, after writing in module order.
+    build_cache.sort_strings(split_inputs);
     let compile_elapsed = blood_clock_millis() - compile_start;
 
     report_diagnostics(args, parse_elapsed, hir_elapsed, typeck_elapsed, codegen_elapsed, compile_elapsed, &ctx);
@@ -4313,10 +4174,10 @@ fn compile_file_streaming(path: &str, output_path: &str, args: &Args, split_inpu
 fn split_monolithic_to_modules(
     monolithic_path: &str,
     worklist: &CodegenWorkList,
-    module_names: &Vec<String>,
+    module_paths: &Vec<String>,
     ctx: &codegen_ctx.CodegenCtx,
     build_dir: &str,
-) {
+) -> bool {
     let split_start = blood_clock_millis();
 
     // Build function name → module_index map from worklist
@@ -4330,32 +4191,17 @@ fn split_monolithic_to_modules(
     let content: &str = file_read_to_string(monolithic_path);
     let bytes = content.as_bytes();
     let len = bytes.len();
-    if len == 0 { return; }
+    if len == 0 { return false; }
 
     // Determine module count
-    let module_count = module_names.len();
-    if module_count <= 1 { return; } // No external modules to split
+    let module_count = module_paths.len();
+    if module_count <= 1 { return true; } // No external modules to split
 
     // Create obj directory
     let mut obj_dir = String.new();
     obj_dir.push_str(build_dir);
     obj_dir.push_str("/obj");
     main_helpers.ensure_dir(obj_dir.as_str());
-
-    // Build per-module output paths (stem from module_names)
-    let mut module_paths: Vec<String> = Vec.with_capacity(module_count);
-    for mi in 0usize..module_count {
-        let stem = if mi == 0 {
-            common.make_string("main")
-        } else {
-            main_helpers.file_stem(&module_names[mi])
-        };
-        let mut path = common.make_string(obj_dir.as_str());
-        path.push('/');
-        path.push_str(stem.as_str());
-        path.push_str(".ll");
-        module_paths.push(path);
-    }
 
     // Scan file to find: preamble end, function blocks, postamble start.
     // Preamble = everything before the first non-internal `define`.
@@ -4506,6 +4352,15 @@ fn split_monolithic_to_modules(
         defid_to_module.insert(worklist.items[wi].def_id.index as u64, worklist.items[wi].module_index);
     }
 
+    // Every unit gets the same postamble. Build it once, rather than
+    // running one character-at-a-time copy of the entire table per module.
+    let mut postamble = String.new();
+    let mut oi: usize = postamble_start;
+    while oi < len {
+        postamble.push(bytes[oi] as char);
+        oi += 1;
+    }
+
     // Phase 4: Write per-module files
     // Each file = preamble + cross-module declares + module's functions + postamble
     for mi in 0usize..module_count {
@@ -4635,7 +4490,7 @@ fn split_monolithic_to_modules(
                 pi += 1;
             }
         }
-        file_write_string(path.as_str(), preamble.as_str());
+        // Batch declarations with the preamble to avoid one open/write/close per declaration.
 
         // Write cross-module declares (for worklist functions NOT in this module).
         // Skip functions not in the worklist (stubs, handler wrappers) — they only
@@ -4645,12 +4500,14 @@ fn split_monolithic_to_modules(
             match defid_to_module.get(decl_def_id as u64) {
                 Option.Some(decl_module) => {
                     if decl_module != module_idx {
-                        file_append_string(path.as_str(), all_declares[di].1.as_str());
+                        preamble.push_str(all_declares[di].1.as_str());
                     }
                 }
                 Option.None => {} // Not in worklist — skip
             }
         }
+
+        if !file_write_string(path.as_str(), preamble.as_str()) { return false; }
 
         // Write this module's function blocks
         for fi in 0usize..fn_blocks.len() {
@@ -4667,295 +4524,17 @@ fn split_monolithic_to_modules(
                     block.push(bytes[bi] as char);
                     bi += 1;
                 }
-                file_append_string(path.as_str(), block.as_str());
+                if !file_append_string(path.as_str(), block.as_str()) { return false; }
             }
         }
 
-        // Write postamble (string constants, metadata, etc.)
-        if postamble_start < len {
-            let mut postamble = String.new();
-            let mut oi: usize = postamble_start;
-            while oi < len {
-                postamble.push(bytes[oi] as char);
-                oi += 1;
-            }
-            file_append_string(path.as_str(), postamble.as_str());
-        }
+        if postamble.len() > 0 && !file_append_string(path.as_str(), postamble.as_str()) { return false; }
     }
 
     let split_elapsed = blood_clock_millis() - split_start;
     common.eprint_wrap_usize("\n  Module split: ", module_count, " modules in ");
     common.eprint_wrap_u64("", split_elapsed, "ms\n");
-}
-
-/// Incremental variant of split_monolithic_to_modules.
-/// Only regenerates .ll files for changed modules. Unchanged modules keep their cached files.
-/// The monolithic .ll only contains functions from changed modules, so unchanged modules
-/// are simply skipped during the split.
-fn split_monolithic_to_modules_incremental(
-    monolithic_path: &str,
-    worklist: &CodegenWorkList,
-    module_names: &Vec<String>,
-    ctx: &codegen_ctx.CodegenCtx,
-    build_dir: &str,
-    skip_modules: &Vec<bool>,
-) {
-    let split_start = blood_clock_millis();
-    let module_count = module_names.len();
-    if module_count <= 1 { return; }
-
-    // Build function name → module_index map from worklist (only changed modules)
-    let mut name_to_module: hashmap.HashMapU64U32 = hashmap.HashMapU64U32.with_capacity(worklist.items.len());
-    for wi in 0usize..worklist.items.len() {
-        let mi = worklist.items[wi].module_index as usize;
-        if mi < skip_modules.len() && skip_modules[mi] {
-            continue; // Skip unchanged modules' functions
-        }
-        let name_hash = hashmap.hash_str(worklist.items[wi].fn_name.as_str());
-        name_to_module.insert(name_hash, worklist.items[wi].module_index);
-    }
-
-    // Read the monolithic file (contains only changed modules' functions)
-    let content: &str = file_read_to_string(monolithic_path);
-    let bytes = content.as_bytes();
-    let len = bytes.len();
-    if len == 0 { return; }
-
-    let mut obj_dir = String.new();
-    obj_dir.push_str(build_dir);
-    obj_dir.push_str("/obj");
-    main_helpers.ensure_dir(obj_dir.as_str());
-
-    // Build per-module output paths
-    let mut module_paths: Vec<String> = Vec.with_capacity(module_count);
-    for mi in 0usize..module_count {
-        let stem = if mi == 0 {
-            common.make_string("main")
-        } else {
-            main_helpers.file_stem(&module_names[mi])
-        };
-        let mut mpath = common.make_string(obj_dir.as_str());
-        mpath.push('/');
-        mpath.push_str(stem.as_str());
-        mpath.push_str(".ll");
-        module_paths.push(mpath);
-    }
-
-    // Find preamble end (first define with !dbg)
-    let mut preamble_end: usize = 0;
-    let mut pos: usize = 0;
-    while pos < len {
-        let line_start = pos;
-        let mut line_end = pos;
-        while line_end < len && bytes[line_end] != 10 { line_end += 1; }
-        let line_len = line_end - line_start;
-        if line_len > 7
-            && bytes[line_start] == 100 && bytes[line_start + 1] == 101
-            && bytes[line_start + 2] == 102 && bytes[line_start + 3] == 105
-            && bytes[line_start + 4] == 110 && bytes[line_start + 5] == 101
-            && bytes[line_start + 6] == 32
-        {
-            let mut has_dbg = false;
-            let mut di: usize = line_start + 7;
-            while di + 3 < line_end {
-                if bytes[di] == 33 && bytes[di + 1] == 100
-                    && bytes[di + 2] == 98 && bytes[di + 3] == 103 {
-                    has_dbg = true;
-                    di = line_end;
-                }
-                di += 1;
-            }
-            if has_dbg {
-                preamble_end = line_start;
-                pos = line_start;
-                break;
-            }
-        }
-        pos = line_end + 1;
-    }
-    if preamble_end == 0 { preamble_end = len; }
-
-    // Collect function blocks
-    let mut fn_blocks: Vec<(u64, usize, usize)> = Vec.with_capacity(3000);
-    pos = preamble_end;
-    while pos < len {
-        let line_start = pos;
-        let mut line_end = pos;
-        while line_end < len && bytes[line_end] != 10 { line_end += 1; }
-        let line_len = line_end - line_start;
-        if line_len > 7
-            && bytes[line_start] == 100 && bytes[line_start + 1] == 101
-            && bytes[line_start + 2] == 102 && bytes[line_start + 3] == 105
-            && bytes[line_start + 4] == 110 && bytes[line_start + 5] == 101
-            && bytes[line_start + 6] == 32
-        {
-            let block_start = line_start;
-            let mut at_pos = line_start + 7;
-            while at_pos < line_end && bytes[at_pos] != 64 { at_pos += 1; }
-            let name_start = at_pos + 1;
-            let mut name_end_pos = name_start;
-            while name_end_pos < line_end && bytes[name_end_pos] != 40 { name_end_pos += 1; }
-            let name_hash = hashmap.hash_bytes_range(bytes, name_start, name_end_pos);
-
-            // Single-line function check
-            let mut last_char_pos = line_end;
-            while last_char_pos > line_start && (bytes[last_char_pos - 1] == 32 || bytes[last_char_pos - 1] == 13) {
-                last_char_pos -= 1;
-            }
-            if last_char_pos > line_start && bytes[last_char_pos - 1] == 125 {
-                let block_end = line_end + 1;
-                fn_blocks.push((name_hash, block_start, if block_end > len { len } else { block_end }));
-                pos = block_end;
-                continue;
-            }
-            // Multi-line function
-            pos = line_end + 1;
-            while pos < len {
-                if bytes[pos] == 125 {
-                    let mut eol = pos + 1;
-                    while eol < len && bytes[eol] != 10 { eol += 1; }
-                    let after = eol - pos - 1;
-                    if after == 0 || (after == 1 && bytes[pos + 1] == 13) {
-                        let block_end = eol + 1;
-                        fn_blocks.push((name_hash, block_start, if block_end > len { len } else { block_end }));
-                        pos = block_end;
-                        break;
-                    }
-                }
-                while pos < len && bytes[pos] != 10 { pos += 1; }
-                pos += 1;
-            }
-            continue;
-        }
-        pos = line_end + 1;
-    }
-
-    let postamble_start = if fn_blocks.len() > 0 {
-        fn_blocks[fn_blocks.len() - 1].2
-    } else { preamble_end };
-
-    // Generate cross-module declares (includes both fresh + cached signatures)
-    let all_declares = ctx.generate_all_declares();
-    let mut defid_to_module: hashmap.HashMapU64U32 = hashmap.HashMapU64U32.with_capacity(worklist.items.len());
-    for wi in 0usize..worklist.items.len() {
-        defid_to_module.insert(worklist.items[wi].def_id.index as u64, worklist.items[wi].module_index);
-    }
-
-    // Write ONLY changed modules' .ll files
-    let mut changed_written: usize = 0;
-    for mi in 0usize..module_count {
-        let module_idx = mi as u32;
-        if mi < skip_modules.len() && skip_modules[mi] {
-            continue; // Unchanged — keep cached .ll
-        }
-        changed_written += 1;
-        let mpath = &module_paths[mi];
-
-        // Write preamble (with @main / static fixups for non-module-0)
-        let mut preamble = String.new();
-        let mut pi: usize = 0;
-        let mut skip_until_brace = false;
-        while pi < preamble_end {
-            let ls = pi;
-            let mut le = pi;
-            while le < preamble_end && bytes[le] != 10 { le += 1; }
-            let ll = le - ls;
-            if module_idx != 0 {
-                if skip_until_brace {
-                    if ll >= 1 && bytes[ls] == 125 { skip_until_brace = false; }
-                    pi = le + 1;
-                    continue;
-                }
-                if ll > 18
-                    && bytes[ls] == 100 && bytes[ls+1] == 101 && bytes[ls+2] == 102
-                    && bytes[ls+3] == 105 && bytes[ls+4] == 110 && bytes[ls+5] == 101
-                    && bytes[ls+6] == 32 && bytes[ls+7] == 105 && bytes[ls+8] == 51
-                    && bytes[ls+9] == 50 && bytes[ls+10] == 32 && bytes[ls+11] == 64
-                    && bytes[ls+12] == 109 && bytes[ls+13] == 97 && bytes[ls+14] == 105
-                    && bytes[ls+15] == 110
-                {
-                    skip_until_brace = true;
-                    pi = le + 1;
-                    continue;
-                }
-                if ll > 2 && bytes[ls] == 64 {
-                    let mut has_global = false;
-                    let mut gp: usize = 0;
-                    let mut gi = ls;
-                    while gi + 8 < le {
-                        if bytes[gi] == 61 && bytes[gi+1] == 32 && bytes[gi+2] == 103
-                            && bytes[gi+3] == 108 && bytes[gi+4] == 111 && bytes[gi+5] == 98
-                            && bytes[gi+6] == 97 && bytes[gi+7] == 108 && bytes[gi+8] == 32 {
-                            has_global = true; gp = gi; gi = le;
-                        }
-                        gi += 1;
-                    }
-                    if has_global {
-                        let mut ci = ls;
-                        while ci < gp + 2 { preamble.push(bytes[ci] as char); ci += 1; }
-                        preamble.push_str("external global ");
-                        ci = gp + 9;
-                        let mut bd: i32 = 0;
-                        let mut te = ci;
-                        while te < le {
-                            if bytes[te] == 123 { bd += 1; }
-                            if bytes[te] == 125 { bd -= 1; }
-                            if bd == 0 && bytes[te] == 32 { break; }
-                            te += 1;
-                        }
-                        while ci < te { preamble.push(bytes[ci] as char); ci += 1; }
-                        preamble.push('\n');
-                        pi = le + 1;
-                        continue;
-                    }
-                }
-            }
-            while pi < le { preamble.push(bytes[pi] as char); pi += 1; }
-            if pi < preamble_end { preamble.push('\n'); pi += 1; }
-        }
-        file_write_string(mpath.as_str(), preamble.as_str());
-
-        // Cross-module declares
-        for di in 0usize..all_declares.len() {
-            let did = all_declares[di].0;
-            match defid_to_module.get(did as u64) {
-                Option.Some(dm) => {
-                    if dm != module_idx {
-                        file_append_string(mpath.as_str(), all_declares[di].1.as_str());
-                    }
-                }
-                Option.None => {}
-            }
-        }
-
-        // This module's function blocks
-        for fi in 0usize..fn_blocks.len() {
-            let fm = match name_to_module.get(fn_blocks[fi].0) {
-                Option.Some(m) => m,
-                Option.None => 0,
-            };
-            if fm == module_idx {
-                let bs = fn_blocks[fi].1;
-                let be = fn_blocks[fi].2;
-                let mut block = String.new();
-                let mut bi = bs;
-                while bi < be { block.push(bytes[bi] as char); bi += 1; }
-                file_append_string(mpath.as_str(), block.as_str());
-            }
-        }
-
-        // Postamble
-        if postamble_start < len {
-            let mut post = String.new();
-            let mut oi = postamble_start;
-            while oi < len { post.push(bytes[oi] as char); oi += 1; }
-            file_append_string(mpath.as_str(), post.as_str());
-        }
-    }
-
-    let split_elapsed = blood_clock_millis() - split_start;
-    common.eprint_wrap_usize("\n  Incremental split: ", changed_written, " changed modules in ");
-    common.eprint_wrap_u64("", split_elapsed, "ms\n");
+    true
 }
 
 // ============================================================
@@ -5237,140 +4816,6 @@ fn finalize_codegen_passes(
 
     // Final flush: write any remaining buffered IR to disk
     ctx.flush_write_buffer();
-}
-
-/// Computes which modules are unchanged (for incremental compilation).
-/// Compares per-module source hashes against cached hashes and checks for existing .ll/.o files.
-/// Returns a Vec<bool> where true = module unchanged (can be skipped).
-fn compute_skip_modules(
-    module_names: &Vec<String>,
-    path: &str,
-    base_dir: &str,
-    exe_path: &str,
-    hash_dir: &str,
-    build_dir: &str,
-) -> Vec<bool> {
-    let module_count = module_names.len();
-    let mut skip_modules: Vec<bool> = Vec.new();
-
-    main_helpers.ensure_dir(hash_dir);
-    let mut obj_dir = common.make_string(build_dir);
-    obj_dir.push_str("/obj");
-    main_helpers.ensure_dir(obj_dir.as_str());
-
-    let mut changed_count: usize = 0;
-    for mi in 0usize..module_count {
-        let mod_path = &module_names[mi];
-        let hash = if mi == 0 {
-            build_cache.hash_module_source(path, base_dir, exe_path)
-        } else {
-            build_cache.hash_module_source(mod_path.as_str(), source.parent_dir(mod_path.as_str()).as_str(), exe_path)
-        };
-        let stem = if mi == 0 {
-            common.make_string("main")
-        } else {
-            main_helpers.file_stem(mod_path)
-        };
-        let cached = build_cache.read_cached_hash(hash_dir, stem.as_str());
-        let mut ll_exists = false;
-        let mut o_exists = false;
-        {
-            let mut ll_p = common.make_string(obj_dir.as_str());
-            ll_p.push('/');
-            ll_p.push_str(stem.as_str());
-            ll_p.push_str(".ll");
-            ll_exists = file_exists(ll_p.as_str());
-            let mut o_p = common.make_string(obj_dir.as_str());
-            o_p.push('/');
-            o_p.push_str(stem.as_str());
-            o_p.push_str(".o");
-            o_exists = file_exists(o_p.as_str());
-        }
-        let is_unchanged = hash != 0 && cached == hash && ll_exists && o_exists;
-        skip_modules.push(is_unchanged);
-        if !is_unchanged {
-            changed_count += 1;
-        }
-    }
-    // If all modules changed, disable incremental
-    if changed_count >= module_count {
-        for si in 0usize..skip_modules.len() {
-            skip_modules[si] = false;
-        }
-    }
-    skip_modules
-}
-
-/// Splits the monolithic IR into per-module `.ll` files under `build_dir/obj/`,
-/// saves the `fn_signatures` cache, and writes per-module content hashes to
-/// `hash_dir` for the next incremental run.
-///
-/// This is the tail of the split-modules path in `compile_file_streaming`.
-/// It must run before the codegen region is destroyed because `ctx.fn_signatures`
-/// is allocated in that region (see the comment at the call site).
-fn split_and_save_module_artifacts(
-    output_path: &str,
-    worklist: &CodegenWorkList,
-    module_names: &Vec<String>,
-    ctx: &codegen_ctx.CodegenCtx,
-    build_dir: &str,
-    incremental_active: bool,
-    skip_modules: &Vec<bool>,
-    sigs_path: &str,
-    hash_dir: &str,
-    path: &str,
-    base_dir: &str,
-    exe_path: &str,
-    save_cache: bool,
-) {
-    // Split: honors incremental skip flags if active, otherwise full split.
-    if incremental_active {
-        split_monolithic_to_modules_incremental(
-            output_path, worklist, module_names, ctx, build_dir, skip_modules,
-        );
-    } else {
-        split_monolithic_to_modules(output_path, worklist, module_names, ctx, build_dir);
-    }
-
-    // A bootstrap build explicitly disables the cache. Do not re-read the
-    // dependency closure of every module or persist signatures in that case.
-    if !save_cache { return; }
-
-    // Save fn_sigs cache (all signatures — fresh + cached).
-    let sigs_text = ctx.serialize_fn_signatures();
-    file_write_string(sigs_path, sigs_text.as_str());
-
-    // Save per-module hashes (only meaningful when there is more than one module).
-    let module_count = module_names.len();
-    if module_count > 1 {
-        for mi in 0usize..module_count {
-            let mod_path = &module_names[mi];
-            let stem = if mi == 0 {
-                common.make_string("main")
-            } else {
-                main_helpers.file_stem(mod_path)
-            };
-            let hash = if mi < skip_modules.len() && skip_modules[mi] {
-                // Unchanged — keep existing hash (it's already correct).
-                build_cache.read_cached_hash(hash_dir, stem.as_str())
-            } else {
-                // Changed — recompute the hash. `module_hashes` from the caller
-                // is already out of scope, so we regenerate here.
-                if mi == 0 {
-                    build_cache.hash_module_source(path, base_dir, exe_path)
-                } else {
-                    build_cache.hash_module_source(
-                        mod_path.as_str(),
-                        source.parent_dir(mod_path.as_str()).as_str(),
-                        exe_path,
-                    )
-                }
-            };
-            if hash != 0 {
-                build_cache.write_cached_hash(hash_dir, stem.as_str(), hash);
-            }
-        }
-    }
 }
 
 /// Registers all def_names in the codegen context: function bodies (1a), all items (1b),
@@ -5792,8 +5237,9 @@ fn compile_monomorphized_bodies(
 
                 // Codegen the specialized body
                 let mono_ir = codegen.generate_function_with_ctx(ctx, &mono_mir.body, req.fn_name.as_str(), 0, mod_count);
-                file_append_string(output_path, mono_ir.as_str());
+                if !file_append_string(output_path, mono_ir.as_str()) { ctx.write_failed = true; }
 
+                if mono_mir.closure_names.len() > 0 { ctx.needs_monolith = true; }
                 // Compile closure/inline handler bodies from the mono MIR
                 let mut mcli: usize = 0;
                 while mcli < mono_mir.closure_names.len() && mcli < mono_mir.closure_mir.len() {
@@ -5814,7 +5260,7 @@ fn compile_monomorphized_bodies(
                         }
                     }
                     let mc_ir = codegen.generate_function_with_ctx(ctx, mcbody, mcname.as_str(), 0, mod_count);
-                    file_append_string(output_path, mc_ir.as_str());
+                    if !file_append_string(output_path, mc_ir.as_str()) { ctx.write_failed = true; }
                     if mc_is_hop { ctx.is_handler_op = false; }
                     mcli += 1;
                 }

@@ -330,6 +330,7 @@ pub fn generate_function_with_ctx(
     ctx.clear_locals();
     ctx.output = String.new();
     // Set up DWARF debug info for this function (source file + line)
+    ctx.in_external_unit = module_index != 0;
     ctx.setup_debug_function(fn_name, body.span.line, module_index, module_count);
     ctx.begin_function(common.make_string(fn_name));
 
