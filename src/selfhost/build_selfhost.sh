@@ -66,7 +66,7 @@ log_metric() {
         typeck_ms=$(grep '^ *Type checking' "$LOG_FILE" | tail -1 | sed 's/.*Type checking *//; s/,//g; s/ms.*//' || true)
         codegen_ms=$(grep '^ *Codegen ' "$LOG_FILE" | tail -1 | sed 's/.*Codegen *//; s/,//g; s/ms.*//' || true)
         # Match both old ("llc-18 (per-module)") and new ("llc (per-module)") compiler output formats.
-        llc_ms=$(grep -E 'llc(-[0-9]+)? \(per-module\)' "$LOG_FILE" | tail -1 | sed -E 's/.*llc(-[0-9]+)? \(per-module\) *//; s/,//g; s/ms.*//' || true)
+        llc_ms=$(grep -E '^ *llc(-[0-9]+)?( \(per-module\))? +[0-9]' "$LOG_FILE" | tail -1 | sed -E 's/.*llc(-[0-9]+)?( \(per-module\))? *//; s/,//g; s/ms.*//' || true)
         split_ms=$(grep 'Module split:' "$LOG_FILE" | tail -1 | sed 's/.*in //; s/ms.*//' || true)
         par_workers=$(grep 'parallel codegen:' "$LOG_FILE" | tail -1 | sed 's/.*parallel codegen: //; s/ workers.*//' || true)
         par_wall_ms=$(grep 'parallel codegen done:' "$LOG_FILE" | tail -1 | sed 's/.*done: //; s/ms.*//' || true)
@@ -154,7 +154,7 @@ check_sub_phase_regression() {
     typeck_ms=$(grep '^ *Type checking' "$log_file" | tail -1 | sed 's/.*Type checking *//; s/,//g; s/ms.*//')
     codegen_ms=$(grep '^ *Codegen ' "$log_file" | tail -1 | sed 's/.*Codegen *//; s/,//g; s/ms.*//')
     # Match both old ("llc-18 (per-module)") and new ("llc (per-module)") compiler output formats.
-    llc_ms=$(grep -E 'llc(-[0-9]+)? \(per-module\)' "$log_file" | tail -1 | sed -E 's/.*llc(-[0-9]+)? \(per-module\) *//; s/,//g; s/ms.*//')
+    llc_ms=$(grep -E '^ *llc(-[0-9]+)?( \(per-module\))? +[0-9]' "$log_file" | tail -1 | sed -E 's/.*llc(-[0-9]+)?( \(per-module\))? *//; s/,//g; s/ms.*//')
 
     # Per-phase baselines (milliseconds) and thresholds (baseline × 1.5).
     # These match the 2026-04-10 steady state with parallel codegen + parallel llc.
@@ -271,10 +271,10 @@ run_with_pty() {
 # for subsequent stages after an explicit runtime rebuild. Never overwrite the
 # input archive with an older one when checking consistency.
 select_runtime() {
-    if [[ ! -f $RUNTIME_A && $RUNTIME_A == "$BUILT_RUNTIME" ]]; then
+    if [[ ! -e $RUNTIME_A && $RUNTIME_A == "$BUILT_RUNTIME" ]]; then
         RUNTIME_A="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
     fi
-    [[ -r $RUNTIME_A && -s $RUNTIME_A ]] || die "Missing runtime archive: $RUNTIME_A"
+    [[ -f $RUNTIME_A && -r $RUNTIME_A && -s $RUNTIME_A ]] || die "Missing runtime archive: $RUNTIME_A"
     export BLOOD_RUST_RUNTIME="$RUNTIME_A"
 }
 
@@ -384,6 +384,9 @@ do_build_first_gen() {
 
     # Clear all caches — cached IR is compiler-version-specific.
     clear_all_caches
+    # Older seeds glob every split module, even with --no-cache. Do not
+    # compile or link leftovers from renamed modules or interrupted builds.
+    rm -f -- "$BUILD_DIR"/obj/*.ll "$BUILD_DIR"/obj/*.o
 
     # Pass --no-cache: populating the per-function content hash cache on a
     # clean build is ~232s of pure I/O waste (2551 functions × ~91ms each
@@ -612,15 +615,10 @@ do_build_blood_runtime() {
 
     mkdir -p "$rt_build"
 
-    # libmprompt is embedded in libblood_runtime_blood.a so every downstream
-    # link inherits mp_* symbols via the Blood runtime archive — no separate
-    # -lmprompt flag threading through main.blood's 5 emit sites.
+    # Embed freshly compiled vendor objects. Their presence alone says
+    # nothing about changes to the unity build, headers or assembly.
     local mp_build="$REPO_ROOT/vendor/libmprompt/build"
-    if [ ! -f "$mp_build/libmprompt.a" ] \
-       || [ ! -f "$mp_build/mprompt.o" ] \
-       || [ ! -f "$mp_build/longjmp_amd64.o" ]; then
-        do_build_libmprompt
-    fi
+    do_build_libmprompt
 
     step "Compiling Blood runtime to LLVM IR${debug_alloc:+ (debug-alloc mode)}"
     "$fg" build --emit llvm-ir --no-cache --build-dir "$rt_dir/build" "$rt_dir/lib.blood"
@@ -785,17 +783,18 @@ do_test_golden() {
             timeout 30 "$bin" check "$src" --stdlib-path "$stdlib" \
                 >/dev/null 2>"$stderr_file" || rc=$?
             if (( rc == 0 )); then
-                # Some errors (e.g. E0806) only arise during codegen.
-                timeout 30 "$bin" build "$src" --no-cache --build-dir "$tmpdir" \
-                    -o "$tmpdir/out" --stdlib-path "$stdlib" \
+                # E0806 can arise during codegen. Stop at IR: a failed llc
+                # or linker also prints "error:" but cannot reject Blood code.
+                timeout 30 "$bin" build "$src" --emit llvm-ir --no-cache --build-dir "$tmpdir" \
+                    -o "$tmpdir/out.ll" --stdlib-path "$stdlib" \
                     >/dev/null 2>"$stderr_file" || rc=$?
             fi
             if (( rc != 1 )) || ! grep -Eq '^error(\[E[0-9]+\])?:' "$stderr_file"; then
                 echo "(expected a compiler diagnostic, got exit $rc)" > "$of"
             else
                 while IFS= read -r line || [[ -n $line ]]; do
-                    [[ $line == '// EXPECT: '* ]] || continue
-                    pat=${line#// EXPECT: }
+                    [[ $line == '// EXPECT:'* ]] || continue
+                    pat=${line#// EXPECT:}; pat=${pat# }
                     if ! grep -qF -- "$pat" "$stderr_file"; then
                         printf '(missing diagnostic: %s)\n' "$pat" > "$of"
                         break
@@ -818,7 +817,8 @@ do_test_golden() {
         tmpdir=$(mktemp -d) || return 1
         # Compile with timeout (prevents compiler hangs)
         if ! timeout 30 "$bin" build "$src" --no-cache --build-dir "$tmpdir" \
-                -o "$tmpdir/out" --stdlib-path "$stdlib" >/dev/null 2>&1; then
+                -o "$tmpdir/out.ll" --stdlib-path "$stdlib" >/dev/null 2>&1 ||
+                [[ ! -f $tmpdir/out || ! -x $tmpdir/out ]]; then
             echo "COMP_FAIL" > "$rf"
             echo "(compile)" > "$of"
             rm -rf "$tmpdir"
