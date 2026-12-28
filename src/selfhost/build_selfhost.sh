@@ -295,7 +295,11 @@ check_runtime_consistency() {
 build_candidate_runtime() {
     local fg="$BUILD_DIR/first_gen"
     if [[ -x $SEED_COMPILER ]]; then fg=$SEED_COMPILER; fi
-    RUNTIME_COMPILER="$fg" do_build_blood_runtime
+    # Even IR-only mode on older seeds performs runtime discovery. Select
+    # the committed input until the fresh output exists and verifies.
+    local seed_rt="$REPO_ROOT/bootstrap/libblood_runtime_blood.a"
+    [[ -s $seed_rt ]] || die "Missing bootstrap runtime: $seed_rt"
+    BLOOD_RUST_RUNTIME="$seed_rt" RUNTIME_COMPILER="$fg" do_build_blood_runtime
     RUNTIME_A="$BUILT_RUNTIME"
     select_runtime
 }
@@ -308,7 +312,8 @@ clear_all_caches() {
 
 check_zombies() {
     local procs
-    procs=$(pgrep -af "(first_gen|second_gen|third_gen) build" 2>/dev/null | grep -v "$$" || true)
+    # Report actual compiler PIDs only, never the invoking shell's arguments.
+    procs=$(pgrep -l -x 'first_gen|second_gen|third_gen' 2>/dev/null || true)
     if [ -n "$procs" ]; then
         warn "Existing compiler processes detected:"
         printf "%s\n" "$procs" | sed 's/^/    /'

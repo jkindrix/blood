@@ -1675,14 +1675,17 @@ fn infer_method_call(
     let interner = type_intern.type_interner();
     match interner.get(resolved_receiver) {
         &type_intern.InternedTypeKind.Infer(var_id) => {
+            // Recursive inference and fresh_infer may grow the interner.
+            // Copy the key before either can invalidate this element view.
+            let receiver_var = var_id.index;
             for i in 0usize..args.len() {
                 infer_expr(checker, &args[i]);
             }
             let return_ty = checker.fresh_infer();
             // Extract the TyVarId index from the fresh infer
-            let return_var = match type_intern.type_interner().get(return_ty) {
-                &type_intern.InternedTypeKind.Infer(ret_var) => ret_var.index,
-                _ => 0,
+            let return_var = match type_intern.type_interner().infer_var(return_ty) {
+                Option.Some(ret_var) => ret_var.index,
+                Option.None => panic("fresh_infer did not return an inference variable"),
             };
 
             // Bind return type from trait bounds on this type parameter.
@@ -1727,18 +1730,19 @@ fn infer_method_call(
                 Option.None => {}
             }
 
-            checker.record_pending_method_call(method.span.start, var_id.index, method.symbol, common.make_string(""), return_var);
+            checker.record_pending_method_call(method.span.start, receiver_var, method.symbol, common.make_string(""), return_var);
             return return_ty;
         }
         &type_intern.InternedTypeKind.Param(param_var_id) => {
+            let receiver_var = param_var_id.index;
             // Generic-impl-body case: defer resolution to the mono pass.
             for i in 0usize..args.len() {
                 infer_expr(checker, &args[i]);
             }
             let return_ty = checker.fresh_infer();
-            let return_var = match type_intern.type_interner().get(return_ty) {
-                &type_intern.InternedTypeKind.Infer(ret_var) => ret_var.index,
-                _ => 0,
+            let return_var = match type_intern.type_interner().infer_var(return_ty) {
+                Option.Some(ret_var) => ret_var.index,
+                Option.None => panic("fresh_infer did not return an inference variable"),
             };
 
             // Bind return type from trait bounds on this type parameter.
@@ -1781,7 +1785,7 @@ fn infer_method_call(
                 Option.None => {}
             }
 
-            checker.record_pending_method_call(method.span.start, param_var_id.index, method.symbol, common.make_string(""), return_var);
+            checker.record_pending_method_call(method.span.start, receiver_var, method.symbol, common.make_string(""), return_var);
             return return_ty;
         }
         _ => {}
