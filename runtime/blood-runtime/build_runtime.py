@@ -38,7 +38,7 @@ def process_ir(input_path, output_path):
         'blood_float64_to_bits', '__builtin_safepoint_check',
         'call_handler_op', 'println_int', 'println_bool', 'print_int',
         # Stage 2 print builtins
-        'println_i64', 'print_i64', 'println_char', 'println_f32', 'println_f64',
+        'println_i64', 'print_i64', 'println_f32', 'println_f64',
         # Stage 2 type conversion builtins
         'i32_to_i64', 'i64_to_i32', 'size_of_bool', 'size_of_i32', 'size_of_i64',
         # Stage 2 number-to-string conversions
@@ -204,14 +204,6 @@ def process_ir(input_path, output_path):
     impl_lines.append('@.fmt_i64_nn = private unnamed_addr constant [4 x i8] c"%ld\\00"\n')
     impl_lines.append('define void @print_i64(i64 %val) {\n')
     impl_lines.append('  call i32 (ptr, ...) @printf(ptr @.fmt_i64_nn, i64 %val)\n')
-    impl_lines.append('  call i32 @fflush(ptr null)\n')
-    impl_lines.append('  ret void\n')
-    impl_lines.append('}\n')
-
-    # println_char(i32) -> void : print Unicode code point as character + newline
-    impl_lines.append('define void @println_char(i32 %c) {\n')
-    impl_lines.append('  call i32 @putchar(i32 %c)\n')
-    impl_lines.append('  call i32 @putchar(i32 10)\n')
     impl_lines.append('  call i32 @fflush(ptr null)\n')
     impl_lines.append('  ret void\n')
     impl_lines.append('}\n')
