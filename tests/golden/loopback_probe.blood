@@ -1,0 +1,22 @@
+// Opt-in Linux loopback test. Run with three one-shot listeners.
+// 19441 and 19442 read four bytes, send "pong" and close.
+// 19443 accepts but sends nothing for two seconds. Leave 19444 closed.
+mod stdlib_tcp;
+
+fn main() -> i32 {
+    let good = stdlib_tcp.exchange_local(19441, "ping", 2000, 4);
+    println_int(good.error);
+    if good.error != 0 || good.bytes.len() != 4 { return 1; }
+    if good.bytes[0] != 112 || good.bytes[3] != 103 { return 2; }
+    let large = stdlib_tcp.exchange_local(19442, "ping", 2000, 3);
+    println_int(large.error);
+    if large.error != 7 { return 3; }
+    let slow = stdlib_tcp.exchange_local(19443, "ping", 100, 10);
+    println_int(slow.error);
+    if slow.error != 4 { return 4; }
+    let refused = stdlib_tcp.exchange_local(19444, "ping", 500, 10);
+    println_int(refused.error);
+    if refused.error != 3 { return 5; }
+    println_str("live tcp ok");
+    0
+}
