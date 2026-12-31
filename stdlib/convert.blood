@@ -81,3 +81,25 @@ pub fn parse_hex(s: &str) -> i64 {
 pub fn parse_binary(s: &str) -> i64 {
     parse_i64_radix(s, 2)
 }
+
+/// Decimal i32 with an optional sign. None distinguishes invalid input or
+/// overflow from zero. Leading zeroes are allowed, whitespace is not.
+pub fn try_parse_int(text: &str) -> Option<i32> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 { return Option.None; }
+    let negative = bytes[0] == 45;
+    let mut pos: usize = 0;
+    if negative || bytes[0] == 43 { pos = 1; }
+    if pos == bytes.len() { return Option.None; }
+    let mut value: i64 = 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 48 || b > 57 { return Option.None; }
+        value = value * 10 + ((b - 48) as i64);
+        if value > 2147483648i64 { return Option.None; }
+        pos += 1;
+    }
+    if negative { value = 0 - value; }
+    if value > 2147483647i64 { return Option.None; }
+    Option.Some(value as i32)
+}
