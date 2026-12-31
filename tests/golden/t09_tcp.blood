@@ -1,0 +1,11 @@
+// EXPECT: tcp ok
+mod stdlib_tcp;
+
+fn main() -> i32 {
+    let a = stdlib_tcp.exchange_local(65536, "x", 10, 4);
+    let b = stdlib_tcp.exchange_local(80, "x", 0, 4);
+    let c = stdlib_tcp.exchange_local(80, "", 10, 4);
+    if a.error != 1 || b.error != 1 || c.error != 1 { return 1; }
+    println_str("tcp ok");
+    0
+}
