@@ -1,0 +1,25 @@
+// EXPECT: json ok
+mod stdlib_json;
+
+fn rejected(text: &str) -> bool {
+    let d = stdlib_json.parse(text);
+    !d.ok
+}
+
+fn main() -> i32 {
+    let d = stdlib_json.parse("{\"x\":[true, false, null, -1.2e+5],\"y\":\"\\ud83c\\udf0dé\"}");
+    if !d.ok { return 1; }
+    let y = stdlib_json.get(&d, 0, "y");
+    if y < 0 { return 2; }
+    if !str_eq(d.text[y as usize].as_str(), "🌍é") { return 3; }
+    if !str_eq(d.text[5].as_str(), "-1.2e+5") { return 4; }
+    let mut q = String.new();
+    stdlib_json.quote_into(&mut q, "ș\n");
+    if !str_eq(q.as_str(), "\"ș\\n\"") { return 5; }
+    if !rejected("{\"x\":0,\"\\u0078\":1}") { return 6; }
+    if !rejected("[1,]") || !rejected("true 0") || !rejected("01") { return 7; }
+    if !rejected("\"\\ud800\"") || !rejected("1e+") || !rejected("\"\\q\"") { return 8; }
+    if !rejected("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]") { return 9; }
+    println_str("json ok");
+    0
+}
