@@ -327,3 +327,24 @@ pub fn clone_string(s: &String) -> String {
     result.push_str(s.as_str());
     result
 }
+
+/// One-based line and byte column at a zero-based UTF-8 byte offset.
+/// LF starts a new line. EOF is a valid position, beyond EOF is None.
+pub struct TextPosition {
+    line: usize,
+    column: usize,
+}
+
+pub fn position_at(text: &str, offset: usize) -> Option<TextPosition> {
+    let bytes = text.as_bytes();
+    if offset > bytes.len() { return Option.None; }
+    let mut line: usize = 1;
+    let mut start: usize = 0;
+    for i in 0usize..offset {
+        if bytes[i] == 10 {
+            line += 1;
+            start = i + 1;
+        }
+    }
+    Option.Some(TextPosition { line: line, column: offset - start + 1 })
+}
