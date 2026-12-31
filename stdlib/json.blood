@@ -1,0 +1,272 @@
+// Indexed JSON reader. A successful document has root index 0.
+// Object children carry their decoded key. Arrays keep input order.
+// Number text is preserved verbatim to avoid rounding large IDs.
+// Duplicate object keys, unpaired surrogates and nesting over 32 are errors.
+pub struct Document {
+    ok: bool,
+    offset: usize,
+    parent: Vec<i32>,
+    key: Vec<String>,
+    kind: Vec<u8>,
+    text: Vec<String>,
+}
+
+struct Source {
+    bytes: Vec<u8>,
+    pos: usize,
+    len: usize,
+    ok: bool,
+}
+
+fn peek(s: &mut Source) -> u8 {
+    if s.pos >= s.len { return 0; }
+    s.bytes[s.pos]
+}
+
+fn advance(s: &mut Source) -> u8 {
+    if s.pos >= s.len { s.ok = false; return 0; }
+    let b = s.bytes[s.pos];
+    s.pos += 1;
+    b
+}
+
+fn space(s: &mut Source) {
+    while s.pos < s.len {
+        let b = peek(s);
+        if b != 32 && b != 9 && b != 10 && b != 13 { return; }
+        s.pos += 1;
+    }
+}
+
+fn hex_quad(s: &mut Source) -> i32 {
+    let mut value: i32 = 0;
+    for i in 0..4 {
+        let b = advance(s) as i32;
+        value *= 16;
+        if b >= 48 && b <= 57 { value += b - 48; }
+        else if b >= 65 && b <= 70 { value += b - 55; }
+        else if b >= 97 && b <= 102 { value += b - 87; }
+        else { s.ok = false; return 0; }
+    }
+    value
+}
+
+fn parse_raw_string(s: &mut Source) -> String {
+    let open: u8 = advance(s);
+    if open != 34 {
+        s.ok = false;
+        return String.new();
+    }
+
+
+    let mut result: String = String.new();
+    let mut pos: usize = s.pos;
+
+    while pos < s.len {
+        let b: u8 = advance(s);
+        pos = s.pos;
+
+        if b == 34 { return result; }
+        if b == 92 {
+            if pos >= s.len {
+                s.ok = false;
+                return result;
+            }
+            let esc: u8 = advance(s);
+            pos = s.pos;
+            if esc == 110 { result.push(10 as char); }
+            else if esc == 116 { result.push(9 as char); }
+            else if esc == 114 { result.push(13 as char); }
+            else if esc == 34 { result.push(34 as char); }
+            else if esc == 92 { result.push(92 as char); }
+            else if esc == 47 { result.push(47 as char); }
+            else if esc == 98 { result.push(8 as char); }
+            else if esc == 102 { result.push(12 as char); }
+            else if esc == 117 {
+                let mut cp = hex_quad(s);
+                if cp >= 55296 && cp <= 56319 {
+                    if advance(s) != 92 || advance(s) != 117 { s.ok = false; return result; }
+                    let low = hex_quad(s);
+                    if low < 56320 || low > 57343 {
+                        s.ok = false;
+                        return result;
+                    }
+                    cp = 65536 + (cp - 55296) * 1024 + low - 56320;
+                } else if cp >= 56320 && cp <= 57343 {
+                    s.ok = false;
+                    return result;
+                }
+                result.push(cp as char);
+                pos = s.pos;
+            } else {
+                s.ok = false;
+                return result;
+            }
+        } else if b < 32 {
+            s.ok = false;
+            return result;
+        } else if b >= 128 {
+            let mut cp = (b as i32) % 32;
+            let mut n: i32 = 1;
+            if b >= 240 { n = 3; cp = cp % 8; }
+            else if b >= 224 { n = 2; cp = cp % 16; }
+            if b < 194 || b > 244 { s.ok = false; return result; }
+            while n > 0 {
+                let next = advance(s);
+                if next < 128 || next > 191 { s.ok = false; return result; }
+                cp = cp * 64 + (next as i32) % 64;
+                n -= 1;
+            }
+            if (b >= 240 && cp < 65536) || (b >= 224 && cp < 2048) || (cp >= 55296 && cp <= 57343) || cp > 1114111 {
+                s.ok = false;
+                return result;
+            }
+            result.push(cp as char);
+            pos = s.pos;
+        } else {
+            result.push(b as char);
+        }
+    }
+    s.ok = false;
+    result
+}
+
+pub fn quote_into(out: &mut String, s: &str) {
+    out.push(34 as char);
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if b == 34 || b == 92 { out.push(92 as char); out.push(b as char); }
+        else if b == 10 { out.push(92 as char); out.push(110 as char); }
+        else if b == 9 { out.push(92 as char); out.push(116 as char); }
+        else if b == 13 { out.push(92 as char); out.push(114 as char); }
+        else if b == 8 { out.push(92 as char); out.push(98 as char); }
+        else if b == 12 { out.push(92 as char); out.push(102 as char); }
+        else if b < 32 {
+            let digits = "0123456789abcdef".as_bytes();
+            out.push(92 as char);
+            out.push_str("u00");
+            out.push(digits[(b as usize) / 16] as char);
+            out.push(digits[(b as usize) % 16] as char);
+        } else if b < 128 { out.push(b as char); }
+        else {
+            // The input is a UTF-8 string.
+            let mut cp = (b as i32) % 32;
+            let mut n: usize = 1;
+            if b >= 240 { n = 3; cp = cp % 8; }
+            else if b >= 224 { n = 2; cp = cp % 16; }
+            while n > 0 && i < bytes.len() {
+                cp = cp * 64 + (bytes[i] as i32) % 64;
+                n -= 1;
+                i += 1;
+            }
+            out.push(cp as char);
+        }
+    }
+    out.push(34 as char);
+}
+
+fn digits(s: &mut Source) {
+    let start = s.pos;
+    while peek(s) >= 48 && peek(s) <= 57 { s.pos += 1; }
+    if s.pos == start { s.ok = false; }
+}
+
+fn number(s: &mut Source) -> String {
+    let start = s.pos;
+    if peek(s) == 45 { s.pos += 1; }
+    if peek(s) == 48 { s.pos += 1; } else { digits(s); }
+    if peek(s) == 46 { s.pos += 1; digits(s); }
+    if peek(s) == 69 || peek(s) == 101 {
+        s.pos += 1;
+        if peek(s) == 43 || peek(s) == 45 { s.pos += 1; }
+        digits(s);
+    }
+    let mut out = String.new();
+    let mut i = start;
+    while i < s.pos { out.push(s.bytes[i] as char); i += 1; }
+    out
+}
+
+fn literal(s: &mut Source, word: &str) -> String {
+    let bytes = word.as_bytes();
+    let mut out = String.new();
+    for i in 0usize..bytes.len() {
+        if advance(s) != bytes[i] { s.ok = false; return out; }
+    }
+    out.push_str(word);
+    out
+}
+
+/// Returns the matching direct child, or -1 for a missing key.
+pub fn get(d: &Document, parent: i32, key: &str) -> i32 {
+    if parent < 0 || (parent as usize) >= d.kind.len() { return -1; }
+    if d.kind[parent as usize] != 123 { return -1; }
+    let mut i: usize = (parent as usize) + 1;
+    while i < d.parent.len() {
+        if d.parent[i] == parent && str_eq(d.key[i].as_str(), key) { return i as i32; }
+        i += 1;
+    }
+    -1
+}
+
+// kind is the first byte of a value, normalized to '0' for all numbers.
+fn value(s: &mut Source, d: &mut Document, parent: i32, key: String, depth: i32) {
+    space(s);
+    let b = peek(s);
+    let id = d.kind.len() as i32;
+    d.parent.push(parent);
+    d.key.push(key);
+    if b == 123 || b == 91 {
+        if depth >= 32 { s.ok = false; return; }
+        d.kind.push(b);
+        d.text.push(String.new());
+        let close: u8 = if b == 123 { 125 } else { 93 };
+        s.pos += 1;
+        space(s);
+        if peek(s) == close { s.pos += 1; return; }
+        while s.ok {
+            space(s);
+            let mut name = String.new();
+            if b == 123 {
+                name = parse_raw_string(s);
+                if !s.ok || get(&*d, id, name.as_str()) >= 0 { s.ok = false; return; }
+                space(s);
+                if advance(s) != 58 { s.ok = false; return; }
+            }
+            value(s, d, id, name, depth + 1);
+            if !s.ok { return; }
+            space(s);
+            let sep = advance(s);
+            if sep == close { return; }
+            if sep != 44 { s.ok = false; return; }
+        }
+    } else {
+        let mut tag = b;
+        let mut text = String.new();
+        if b == 34 { text = parse_raw_string(s); }
+        else if b == 116 { text = literal(s, "true"); }
+        else if b == 102 { text = literal(s, "false"); }
+        else if b == 110 { text = literal(s, "null"); }
+        else if b == 45 || (b >= 48 && b <= 57) { tag = 48; text = number(s); }
+        else { s.ok = false; return; }
+        d.kind.push(tag);
+        d.text.push(text);
+    }
+}
+
+/// Check ok before inspecting nodes. On failure offset is the parser cursor.
+pub fn parse(input: &str) -> Document {
+    let bytes = input.as_bytes();
+    let mut s = Source { bytes: Vec.new(), pos: 0, len: bytes.len(), ok: true };
+    for i in 0usize..bytes.len() { s.bytes.push(bytes[i]); }
+    let mut d = Document { ok: false, offset: 0, parent: Vec.new(),
+        key: Vec.new(), kind: Vec.new(), text: Vec.new() };
+    value(&mut s, &mut d, -1, String.new(), 0);
+    space(&mut s);
+    d.offset = s.pos;
+    d.ok = s.ok && s.pos == s.len;
+    d
+}
