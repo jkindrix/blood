@@ -1,0 +1,10 @@
+// EXPECT: missing
+mod stdlib_args;
+
+fn main() -> i32 {
+    match stdlib_args.option_value("--count") {
+        Option.Some(s) => { print_str("value="); println_str(s); }
+        Option.None => { println_str("missing"); }
+    }
+    0
+}
