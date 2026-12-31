@@ -1,0 +1,26 @@
+// EXPECT: http ok
+mod stdlib_http;
+
+fn decode(text: &str) -> stdlib_http.Response {
+    let mut wire: Vec<u8> = Vec.new();
+    let bytes = text.as_bytes();
+    for i in 0usize..bytes.len() { wire.push(bytes[i]); }
+    stdlib_http.parse(&wire)
+}
+
+fn main() -> i32 {
+    let a = decode("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    if a.error != 0 || a.body.len() != 2 || a.status != 200 { return 1; }
+    let b = decode("HTTP/1.1 400 Bad\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\nx\r\n1\r\ny\r\n0\r\n\r\n");
+    if b.status != 400 || b.body.len() != 2 || b.body[1] != 121 { return 2; }
+    let c = decode("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab");
+    if c.error != 8 { return 3; }
+    let d = decode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    if d.error != 8 { return 4; }
+    let e = decode("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n");
+    if e.error != 8 { return 5; }
+    let f = stdlib_http.post_json_local(80, "/\r\nx", "{}", 1);
+    if f.error != 9 { return 6; }
+    println_str("http ok");
+    0
+}

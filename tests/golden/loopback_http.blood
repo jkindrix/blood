@@ -1,0 +1,13 @@
+// Opt-in live test. The listener must return a 200 response containing {}.
+// Listen on 127.0.0.1 port 19445, read the complete request and send
+// HTTP/1.1 with Content-Length: 2 and Connection: close, then close.
+mod stdlib_http;
+
+fn main() -> i32 {
+    let reply = stdlib_http.post_json_local(19445, "/api/generate", "{\"q\":\"é\"}", 2000);
+    if reply.error != 0 { println_int(reply.error); return 1; }
+    if reply.status != 200 || reply.body.len() != 2 { return 2; }
+    if reply.body[0] != 123 || reply.body[1] != 125 { return 3; }
+    println_str("live http ok");
+    0
+}
