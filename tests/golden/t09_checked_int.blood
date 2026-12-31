@@ -1,0 +1,27 @@
+// EXPECT: checked integers ok
+mod stdlib_convert;
+
+fn accepts(text: &str, expected: i32) -> bool {
+    match stdlib_convert.try_parse_int(text) {
+        Option.Some(n) => n == expected,
+        Option.None => false,
+    }
+}
+
+fn rejects(text: &str) -> bool {
+    match stdlib_convert.try_parse_int(text) {
+        Option.Some(_) => false,
+        Option.None => true,
+    }
+}
+
+fn main() -> i32 {
+    if !accepts("0", 0) || !accepts("+0007", 7) || !accepts("-42", -42) { return 1; }
+    if !accepts("2147483647", 2147483647) || !accepts("-2147483648", -2147483647 - 1) { return 2; }
+    if !rejects("2147483648") || !rejects("-2147483649") { return 3; }
+    if !rejects("99999999999999999999999999999") { return 4; }
+    if !rejects("-") || !rejects("+") || !rejects("") { return 5; }
+    if !rejects("1a") || !rejects(" 2") || !rejects("2 ") { return 6; }
+    println_str("checked integers ok");
+    0
+}
