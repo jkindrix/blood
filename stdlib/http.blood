@@ -1,0 +1,148 @@
+// Opt-in Linux loopback HTTP/1.1 client for bounded, non-streaming requests.
+// No TLS, remote hosts, proxies, redirects, compression, trailers or upgrades.
+// Waits for EOF even with a Content-Length. The timeout covers the exchange.
+mod tcp;
+
+pub struct Response {
+    // 0 success (inspect status separately), 1..7 TCP errors, 8 malformed
+    // response or unsupported framing, 9 invalid request.
+    error: i32,
+    status: i32,
+    body: Vec<u8>,
+}
+
+fn invalid(code: i32) -> Response {
+    Response { error: code, status: 0, body: Vec.new() }
+}
+
+fn line_end(wire: &Vec<u8>, start: usize) -> usize {
+    let mut i = start;
+    while i + 1 < wire.len() && i - start <= 8192 {
+        if wire[i] == 13 && wire[i + 1] == 10 { return i; }
+        if wire[i] < 32 && wire[i] != 9 { return wire.len(); }
+        i += 1;
+    }
+    wire.len()
+}
+
+fn matches_ascii(wire: &Vec<u8>, start: usize, end: usize, text: &str) -> bool {
+    if end < start || end - start != text.len() { return false; }
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < end {
+        let mut b = wire[i];
+        if b >= 65 && b <= 90 { b += 32; }
+        if b != bytes[i - start] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Reject signs, empty sizes, overflow and chunks over the wire limit.
+fn size_value(wire: &Vec<u8>, start: usize, end: usize, radix: i32) -> i32 {
+    if start >= end { return -1; }
+    let mut v: i32 = 0;
+    let mut i = start;
+    while i < end {
+        let b = wire[i] as i32;
+        let mut digit: i32 = -1;
+        if b >= 48 && b <= 57 { digit = b - 48; }
+        else if b >= 65 && b <= 70 { digit = b - 55; }
+        else if b >= 97 && b <= 102 { digit = b - 87; }
+        if digit < 0 || digit >= radix { return -1; }
+        v = v * radix + digit;
+        if v > 1048576 { return -1; }
+        i += 1;
+    }
+    v
+}
+
+fn chunks(wire: &Vec<u8>, start: usize, out: &mut Vec<u8>) -> bool {
+    let mut i = start;
+    while i < wire.len() {
+        let end = line_end(wire, i);
+        if end == wire.len() { return false; }
+        let n = size_value(wire, i, end, 16);
+        if n < 0 { return false; }
+        i = end + 2;
+        let stop = i + (n as usize);
+        if stop + 2 > wire.len() { return false; }
+        if wire[stop] != 13 || wire[stop + 1] != 10 { return false; }
+        if n == 0 { return stop + 2 == wire.len(); }
+        while i < stop { out.push(wire[i]); i += 1; }
+        i += 2;
+    }
+    false
+}
+
+/// Parse a complete wire response, including its final CRLF if chunked.
+pub fn parse(wire: &Vec<u8>) -> Response {
+    if wire.len() < 16 || wire.len() > 1048576 { return invalid(8); }
+    let first = line_end(wire, 0);
+    if first < 13 || first == wire.len() || wire[12] != 32 { return invalid(8); }
+    if !matches_ascii(wire, 0, 9, "http/1.1 ") { return invalid(8); }
+    let status = size_value(wire, 9, 12, 10);
+    if status < 200 || status > 599 { return invalid(8); }
+    let mut pos = first + 2;
+    let mut length: i32 = -1;
+    let mut chunked = false;
+    while true {
+        let end = line_end(wire, pos);
+        if end == wire.len() || end > 16384 { return invalid(8); }
+        if pos == end { pos += 2; break; }
+        let mut colon = pos;
+        while colon < end && wire[colon] != 58 {
+            if wire[colon] <= 32 || wire[colon] >= 127 { return invalid(8); }
+            colon += 1;
+        }
+        if colon == end || colon == pos { return invalid(8); }
+        let mut a = colon + 1;
+        let mut b = end;
+        while a < b && (wire[a] == 32 || wire[a] == 9) { a += 1; }
+        while b > a && (wire[b - 1] == 32 || wire[b - 1] == 9) { b -= 1; }
+        if matches_ascii(wire, pos, colon, "content-length") {
+            if length >= 0 || chunked { return invalid(8); }
+            length = size_value(wire, a, b, 10);
+            if length < 0 { return invalid(8); }
+        } else if matches_ascii(wire, pos, colon, "transfer-encoding") {
+            if length >= 0 || chunked || !matches_ascii(wire, a, b, "chunked") { return invalid(8); }
+            chunked = true;
+        } else if matches_ascii(wire, pos, colon, "content-encoding") {
+            if !matches_ascii(wire, a, b, "identity") { return invalid(8); }
+        }
+        pos = end + 2;
+    }
+    let mut out = Response { error: 0, status: status, body: Vec.new() };
+    if status == 204 || status == 304 {
+        if pos != wire.len() || chunked || (status == 204 && length >= 0) { return invalid(8); }
+        return out;
+    }
+    if chunked {
+        if !chunks(wire, pos, &mut out.body) { return invalid(8); }
+    } else {
+        if length >= 0 && (length as usize) != wire.len() - pos { return invalid(8); }
+        while pos < wire.len() { out.body.push(wire[pos]); pos += 1; }
+    }
+    out
+}
+
+pub fn post_json_local(port: i32, path: &str, body: &str, timeout_ms: i32) -> Response {
+    if port < 1 || port > 65535 || path.len() == 0 || path.len() > 4096 || body.len() > 1048576 { return invalid(9); }
+    let bytes = path.as_bytes();
+    if bytes[0] != 47 { return invalid(9); }
+    for i in 0usize..bytes.len() {
+        if bytes[i] < 33 || bytes[i] > 126 || bytes[i] == 35 { return invalid(9); }
+    }
+    let mut request = String.new();
+    request.push_str("POST ");
+    request.push_str(path);
+    request.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:");
+    request.push_str(int_to_string(port));
+    request.push_str("\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    request.push_str(int_to_string(body.len() as i32));
+    request.push_str("\r\n\r\n");
+    request.push_str(body);
+    let reply = tcp.exchange_local(port, request.as_str(), timeout_ms, 1048576);
+    if reply.error != 0 { return invalid(reply.error); }
+    parse(&reply.bytes)
+}
