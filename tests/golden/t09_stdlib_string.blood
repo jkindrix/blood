@@ -22,6 +22,7 @@
 // EXPECT: ababab
 // EXPECT: 1
 // EXPECT: hello
+// EXPECT: UTF-8 ok
 mod stdlib_string;
 
 fn make_string(s: &str) -> String {
@@ -40,6 +41,20 @@ fn main() -> i32 {
     test_repeat();
     test_str_equals();
     test_clone();
+    let text = make_string("aé猫🌍:שלום");
+    let part = stdlib_string.substring(&text, 1, 10);
+    let clipped = stdlib_string.substring_str("aé猫🌍", 2, 8);
+    let parts = stdlib_string.split(&text, 58);
+    let upper = stdlib_string.to_uppercase(&text);
+    let old = make_string("猫");
+    let new = make_string("ș");
+    let changed = stdlib_string.replace(&text, &old, &new);
+    if !str_eq(part.as_str(), "é猫🌍") { return 1; }
+    if !str_eq(clipped.as_str(), "猫") { return 1; }
+    if !str_eq(parts[1].as_str(), "שלום") { return 1; }
+    if !str_eq(upper.as_str(), "Aé猫🌍:שלום") { return 1; }
+    if !str_eq(changed.as_str(), "aéș🌍:שלום") { return 1; }
+    println_str("UTF-8 ok");
     0
 }
 
