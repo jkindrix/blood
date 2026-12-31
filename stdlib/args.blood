@@ -49,3 +49,23 @@ pub fn get_option(name: &str) -> &str {
     }
     ""
 }
+
+/// Get the argument directly following name, preserving an explicit empty
+/// value. A bare -- ends the option search. Negative numbers are values.
+pub fn option_value(name: &str) -> Option<&str> {
+    let n = args_count();
+    for i in 1..n {
+        let current = args_get(i);
+        if str_eq(current, "--") { return Option.None; }
+        if str_eq(current, name) {
+            if i + 1 >= n { return Option.None; }
+            let candidate = args_get(i + 1);
+            let bytes = candidate.as_bytes();
+            if bytes.len() >= 2 && bytes[0] == 45 && bytes[1] == 45 {
+                return Option.None;
+            }
+            return Option.Some(candidate);
+        }
+    }
+    Option.None
+}
