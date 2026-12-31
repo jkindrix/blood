@@ -118,3 +118,30 @@ pub fn print_summary(passed: i32, failed: i32) {
     print_int(total);
     println_str(" total");
 }
+
+/// Record one named check without panicking. Returns the outcome so callers
+/// can skip dependent checks when a prerequisite fails.
+pub fn check(name: &str, ok: bool, passed: &mut i32, failed: &mut i32) -> bool {
+    print_str("check ");
+    print_str(name);
+    if ok {
+        *passed += 1;
+        println_str(" ... ok");
+    } else {
+        *failed += 1;
+        println_str(" ... FAILED");
+    }
+    ok
+}
+
+/// Non-aborting integer equality with diagnostics on mismatch.
+pub fn check_equal(name: &str, actual: i32, expected: i32, passed: &mut i32, failed: &mut i32) -> bool {
+    let ok = check(name, actual == expected, passed, failed);
+    if !ok {
+        print_str("expected ");
+        print_int(expected);
+        print_str(", got ");
+        println_int(actual);
+    }
+    ok
+}

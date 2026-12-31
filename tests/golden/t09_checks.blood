@@ -1,0 +1,17 @@
+// EXPECT: check count ... FAILED
+// EXPECT: expected 1, got 2
+// EXPECT: check still running ... ok
+// EXPECT: check negative ... FAILED
+// EXPECT: checks ok
+mod stdlib_testing;
+
+fn main() -> i32 {
+    let mut passed: i32 = 0;
+    let mut failed: i32 = 0;
+    if stdlib_testing.check_equal("count", 2, 1, &mut passed, &mut failed) { return 1; }
+    if !stdlib_testing.check("still running", true, &mut passed, &mut failed) { return 2; }
+    if stdlib_testing.check("negative", false, &mut passed, &mut failed) { return 3; }
+    if passed != 1 || failed != 2 { return 4; }
+    println_str("checks ok");
+    0
+}
