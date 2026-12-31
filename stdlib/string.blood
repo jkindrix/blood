@@ -3,29 +3,43 @@
 // Free functions for string manipulation using byte-level operations.
 // All functions operate on &String or &str and produce new Strings.
 
-/// Extracts a substring from a String by byte range [start, end).
-pub fn substring(s: &String, start: usize, end: usize) -> String {
+// Copy whole UTF-8 scalars. String.push encodes a character, so pushing
+// individual bytes would encode non-ASCII text a second time.
+// Offsets remain byte offsets. Ignore partial scalars at either edge.
+fn append_range(out: &mut String, s: &str, start: usize, end: usize) {
     let bytes = s.as_bytes();
-    let mut result = String.new();
-    let actual_end = if end > bytes.len() { bytes.len() } else { end };
+    let limit = if end < bytes.len() { end } else { bytes.len() };
     let mut i = start;
-    while i < actual_end {
-        result.push(bytes[i] as char);
+    while i < limit {
+        let b = bytes[i];
         i += 1;
+        if b < 128 {
+            out.push(b as char);
+        } else if b >= 192 {
+            let mut n: usize = 1;
+            let mut cp: i32 = (b as i32) % 32;
+            if b >= 240 { n = 3; cp = cp % 8; }
+            else if b >= 224 { n = 2; cp = cp % 16; }
+            if n > limit - i { return; }
+            while n > 0 {
+                cp = cp * 64 + (bytes[i] as i32) % 64;
+                i += 1;
+                n -= 1;
+            }
+            out.push(cp as char);
+        }
     }
-    result
 }
 
-/// Extracts a substring from a &str by byte range [start, end).
+/// Extract complete characters within the byte range [start, end).
+pub fn substring(s: &String, start: usize, end: usize) -> String {
+    substring_str(s.as_str(), start, end)
+}
+
+/// Extract complete characters within the byte range [start, end).
 pub fn substring_str(s: &str, start: usize, end: usize) -> String {
-    let bytes = s.as_bytes();
     let mut result = String.new();
-    let actual_end = if end > bytes.len() { bytes.len() } else { end };
-    let mut i = start;
-    while i < actual_end {
-        result.push(bytes[i] as char);
-        i += 1;
-    }
+    append_range(&mut result, s, start, end);
     result
 }
 
@@ -156,7 +170,7 @@ pub fn index_of(s: &String, needle: &String) -> Option<usize> {
 pub fn replace(s: &String, from: &String, to: &String) -> String {
     let s_bytes = s.as_bytes();
     let from_bytes = from.as_bytes();
-    let to_bytes = to.as_bytes();
+
     let s_len = s_bytes.len();
     let from_len = from_bytes.len();
 
@@ -167,6 +181,7 @@ pub fn replace(s: &String, from: &String, to: &String) -> String {
     let mut result = String.new();
     let mut i: usize = 0;
 
+    let mut start: usize = 0;
     while i < s_len {
         if i + from_len <= s_len {
             let mut matches = true;
@@ -179,17 +194,16 @@ pub fn replace(s: &String, from: &String, to: &String) -> String {
                 j += 1;
             }
             if matches {
-                for k in 0usize..to_bytes.len() {
-                    result.push(to_bytes[k] as char);
-                }
+                append_range(&mut result, s.as_str(), start, i);
+                result.push_str(to.as_str());
                 i += from_len;
+                start = i;
                 continue;
             }
         }
-        result.push(s_bytes[i] as char);
         i += 1;
     }
-
+    append_range(&mut result, s.as_str(), start, s_len);
     result
 }
 
@@ -202,25 +216,13 @@ pub fn split(s: &String, delim: u8) -> Vec<String> {
 
     for i in 0usize..len {
         if bytes[i] == delim {
-            let mut part = String.new();
-            let mut j: usize = start;
-            while j < i {
-                part.push(bytes[j] as char);
-                j += 1;
-            }
-            parts.push(part);
+            parts.push(substring(s, start, i));
             start = i + 1;
         }
     }
 
     // Last segment
-    let mut part = String.new();
-    let mut j: usize = start;
-    while j < len {
-        part.push(bytes[j] as char);
-        j += 1;
-    }
-    parts.push(part);
+    parts.push(substring(s, start, len));
 
     parts
 }
@@ -234,26 +236,14 @@ pub fn split_lines(s: &String) -> Vec<String> {
 
     for i in 0usize..len {
         if bytes[i] == 10 { // '\n'
-            let mut line = String.new();
-            let mut j: usize = start;
-            while j < i {
-                line.push(bytes[j] as char);
-                j += 1;
-            }
-            lines.push(line);
+            lines.push(substring(s, start, i));
             start = i + 1;
         }
     }
 
     // Handle last line (no trailing newline)
     if start < len {
-        let mut line = String.new();
-        let mut j: usize = start;
-        while j < len {
-            line.push(bytes[j] as char);
-            j += 1;
-        }
-        lines.push(line);
+        lines.push(substring(s, start, len));
     }
 
     lines
@@ -265,16 +255,17 @@ pub fn to_uppercase(s: &String) -> String {
     let len = bytes.len();
     let mut result = String.new();
 
+    let mut start: usize = 0;
     for i in 0usize..len {
         let b = bytes[i];
         if b >= 97 && b <= 122 {
             // a-z → A-Z: subtract 32
+            append_range(&mut result, s.as_str(), start, i);
             result.push((b - 32) as char);
-        } else {
-            result.push(b as char);
+            start = i + 1;
         }
     }
-
+    append_range(&mut result, s.as_str(), start, len);
     result
 }
 
@@ -284,16 +275,17 @@ pub fn to_lowercase(s: &String) -> String {
     let len = bytes.len();
     let mut result = String.new();
 
+    let mut start: usize = 0;
     for i in 0usize..len {
         let b = bytes[i];
         if b >= 65 && b <= 90 {
             // A-Z → a-z: add 32
+            append_range(&mut result, s.as_str(), start, i);
             result.push((b + 32) as char);
-        } else {
-            result.push(b as char);
+            start = i + 1;
         }
     }
-
+    append_range(&mut result, s.as_str(), start, len);
     result
 }
 
