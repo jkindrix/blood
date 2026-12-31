@@ -1,0 +1,147 @@
+// Blood Standard Library - Testing Framework
+//
+// Fail-fast assertions panic on failure. A panic terminates the process.
+//
+// Usage:
+//   fn main() -> i32 {
+//       let mut passed: i32 = 0;
+//       let mut failed: i32 = 0;
+//
+//       run_test("addition", &mut passed, &mut failed, || {
+//           assert_equal(2 + 2, 4);
+//           assert_equal(1 + 1, 2);
+//       });
+//
+//       run_test("comparison", &mut passed, &mut failed, || {
+//           assert_true(10 > 5);
+//           assert_false(3 > 7);
+//       });
+//
+//       print_summary(passed, failed);
+//       if failed > 0 { 1 } else { 0 }
+//   }
+
+// ============================================================
+// Assertion Functions
+// ============================================================
+
+/// Asserts that a boolean condition is true.
+pub fn assert_true(condition: bool) {
+    if !condition {
+        panic("assertion failed: expected true, got false");
+    }
+}
+
+/// Asserts that a boolean condition is false.
+pub fn assert_false(condition: bool) {
+    if condition {
+        panic("assertion failed: expected false, got true");
+    }
+}
+
+/// Asserts that two i32 values are equal.
+pub fn assert_equal(actual: i32, expected: i32) {
+    if actual != expected {
+        print_str("assertion failed: expected ");
+        print_int(expected);
+        print_str(", got ");
+        println_int(actual);
+        panic("assertion failed");
+    }
+}
+
+/// Asserts that two i64 values are equal.
+pub fn assert_equal_i64(actual: i64, expected: i64) {
+    if actual != expected {
+        print_str("assertion failed: expected ");
+        print_i64(expected);
+        print_str(", got ");
+        println_i64(actual);
+        panic("assertion failed");
+    }
+}
+
+/// Asserts that two booleans are equal.
+pub fn assert_equal_bool(actual: bool, expected: bool) {
+    if actual != expected {
+        if expected {
+            panic("assertion failed: expected true, got false");
+        } else {
+            panic("assertion failed: expected false, got true");
+        }
+    }
+}
+
+/// Asserts that two strings are equal.
+pub fn assert_equal_str(actual: &str, expected: &str) {
+    if !str_eq(actual, expected) {
+        print_str("assertion failed: expected \"");
+        print_str(expected);
+        print_str("\", got \"");
+        print_str(actual);
+        println_str("\"");
+        panic("assertion failed");
+    }
+}
+
+// ============================================================
+// Test Runner
+// ============================================================
+
+/// Counts a successful return. Panics abort before either counter changes.
+/// The failed parameter is retained for compatibility with existing callers.
+pub fn run_test(name: &str, passed: &mut i32, failed: &mut i32, test_fn: fn() -> ()) {
+    print_str("  test ");
+    print_str(name);
+    print_str(" ... ");
+
+    test_fn();
+    println_str("ok");
+    *passed += 1;
+}
+
+/// Prints a test summary.
+pub fn print_summary(passed: i32, failed: i32) {
+    let total = passed + failed;
+    println_str("");
+    print_str("test result: ");
+    if failed == 0 {
+        print_str("ok");
+    } else {
+        print_str("FAILED");
+    }
+    print_str(". ");
+    print_int(passed);
+    print_str(" passed; ");
+    print_int(failed);
+    print_str(" failed; ");
+    print_int(total);
+    println_str(" total");
+}
+
+/// Record one named check without panicking. Returns the outcome so callers
+/// can skip dependent checks when a prerequisite fails.
+pub fn check(name: &str, ok: bool, passed: &mut i32, failed: &mut i32) -> bool {
+    print_str("check ");
+    print_str(name);
+    if ok {
+        *passed += 1;
+        println_str(" ... ok");
+    } else {
+        *failed += 1;
+        println_str(" ... FAILED");
+    }
+    ok
+}
+
+/// Non-aborting integer equality with diagnostics on mismatch.
+pub fn check_equal(name: &str, actual: i32, expected: i32, passed: &mut i32, failed: &mut i32) -> bool {
+    let ok = check(name, actual == expected, passed, failed);
+    if !ok {
+        print_str("expected ");
+        print_int(expected);
+        print_str(", got ");
+        println_int(actual);
+    }
+    ok
+}
